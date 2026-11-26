@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=AV Stream Control
+GenericName=Audio and Video Streaming Control Panel
+Comment=Minimalistic GUI for PulseAudio/PipeWire Audio Bridge, V4L2 Delayed Video Monitor, and MP4 Encoder
+Exec=/home/pran/.local/bin/pyv /home/pran/Documents/Github/Audio_and_Video-Streaming-System/app.py
+Path=/home/pran/Documents/Github/Audio_and_Video-Streaming-System
+Icon=multimedia-volume-control
+Terminal=false
+Categories=AudioVideo;Audio;Video;
+Keywords=audio;video;stream;microphone;v4l2;pulseaudio;pipewire;vesktop;
+StartupWMClass=app.py
