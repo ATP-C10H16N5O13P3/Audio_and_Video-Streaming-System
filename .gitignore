@@ -1,2 +1,4 @@
 myenv/
 recordings/
+backup/
+__pycache__/
