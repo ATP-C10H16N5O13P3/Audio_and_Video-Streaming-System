@@ -79,8 +79,10 @@ sudo usermod -a -G video $USER  # Log out and back in to apply
 #### Option A: Minimalistic GUI Control Panel (Recommended)
 
 ```bash
-python3 app.py
+python3 app.py   # or `pyv app.py` if using the pyv environment
 ```
+
+> **Note (Wayland + OpenCV):** `app.py` and `video_stream.py` automatically configure `QT_QPA_PLATFORM=wayland` on Wayland sessions and initialize PyQt5's own Qt plugins before importing `cv2`, preventing `opencv-python` from hijacking `QT_QPA_PLATFORM_PLUGIN_PATH`.
 
 * **Audio Bridge Tab:** Start/stop the virtual null-sink, pick input devices for Slot 1 (Mic) & Slot 2 (Desktop/Loopback), adjust live volume & sync delay, toggle MP3/WAV recording, and click **Restart Mic** (soft reconnect) or **Hard Reset Audio** (full PortAudio + sink re-init after USB replug).
 * **Video Monitor Tab:** Pick a V4L2 camera, toggle raw MJPEG recording, adjust live playback delay, toggle borders/fullscreen, or click **Reconnect Camera**.

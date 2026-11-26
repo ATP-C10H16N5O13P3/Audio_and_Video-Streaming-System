@@ -31,6 +31,13 @@ from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
 
 try:
     import cv2
+    # Prevent opencv-python's bundled Qt plugins from hijacking PyQt5's platform plugins
+    _qt_plugin_path = os.environ.get("QT_QPA_PLATFORM_PLUGIN_PATH", "")
+    if "cv2" in _qt_plugin_path:
+        os.environ.pop("QT_QPA_PLATFORM_PLUGIN_PATH", None)
+    _qt_font_dir = os.environ.get("QT_QPA_FONTDIR", "")
+    if "cv2" in _qt_font_dir:
+        os.environ.pop("QT_QPA_FONTDIR", None)
 except ImportError:  # pragma: no cover
     cv2 = None  # type: ignore
 
@@ -795,11 +802,17 @@ def run_stream(target_bus: int, target_dev: int, config: configparser.ConfigPars
     os.environ["QT_LOGGING_RULES"] = config.get(
         "display", "qt_logging_rules", fallback="qt.qpa.wayland*=false;*.debug=false"
     )
+    if os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland" and "QT_QPA_PLATFORM" not in os.environ:
+        os.environ["QT_QPA_PLATFORM"] = "wayland"
     try:
         from PyQt5 import QtCore, QtWidgets
     except ImportError:
         logger.error("PyQt5 is required. Run: pip install PyQt5")
         sys.exit(1)
+
+    pyqt_plugins = QtCore.QLibraryInfo.location(QtCore.QLibraryInfo.PluginsPath)
+    if pyqt_plugins and os.path.isdir(pyqt_plugins):
+        os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = pyqt_plugins
 
     app = QtWidgets.QApplication(sys.argv)
     session_ref: Dict[str, Optional[VideoCaptureSession]] = {"session": None}
