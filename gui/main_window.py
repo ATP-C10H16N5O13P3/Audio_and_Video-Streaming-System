@@ -1,4 +1,4 @@
-"""Minimalistic PyQt5 Control Panel for Audio Bridge, Video Monitor, Encoder, and Live Logs."""
+"""Minimalistic PyQt5 Control Panel with Summary Dashboard, Audio Bridge, Video Monitor, Encoder, and Live Logs."""
 
 from __future__ import annotations
 
@@ -81,8 +81,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("AV Stream Control")
-        self.resize(800, 680)
-        self.setMinimumSize(680, 560)
+        self.resize(840, 700)
+        self.setMinimumSize(700, 580)
         self.setStyleSheet(DARK_STYLESHEET)
 
         # Services
@@ -159,6 +159,7 @@ class MainWindow(QtWidgets.QMainWindow):
         root.addWidget(splitter, 1)
 
         self.tabs = QtWidgets.QTabWidget()
+        self.tabs.addTab(self._build_summary_tab(), "Summary")
         self.tabs.addTab(self._build_audio_tab(), "Audio Bridge")
         self.tabs.addTab(self._build_video_tab(), "Video Monitor")
         self.tabs.addTab(self._build_encode_tab(), "Encode MP4")
@@ -167,6 +168,147 @@ class MainWindow(QtWidgets.QMainWindow):
         splitter.addWidget(self._build_logs_panel())
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
+
+    def _build_summary_tab(self) -> QtWidgets.QWidget:
+        tab = QtWidgets.QWidget()
+        layout = QtWidgets.QVBoxLayout(tab)
+        layout.setSpacing(10)
+
+        # Master Action Row
+        master_box = QtWidgets.QGroupBox("Master Controls")
+        m_row = QtWidgets.QHBoxLayout(master_box)
+        m_row.setSpacing(8)
+
+        self.btn_sum_record_both = QtWidgets.QPushButton("Record Audio + Video")
+        self.btn_sum_record_both.setObjectName("dangerBtn")
+        self.btn_sum_record_both.setMinimumHeight(34)
+        self.btn_sum_record_both.setToolTip(
+            "Automatically starts Audio Bridge & Video Monitor if idle, then records both audio and raw video."
+        )
+        self.btn_sum_record_both.clicked.connect(self._toggle_record_both)
+        m_row.addWidget(self.btn_sum_record_both, 2)
+
+        self.btn_sum_stream_both = QtWidgets.QPushButton("Start Audio + Video")
+        self.btn_sum_stream_both.setObjectName("primaryBtn")
+        self.btn_sum_stream_both.setMinimumHeight(34)
+        self.btn_sum_stream_both.setToolTip("Start/Stop live Audio Bridge and Video Monitor preview (does not auto-record)")
+        self.btn_sum_stream_both.clicked.connect(self._toggle_stream_both)
+        m_row.addWidget(self.btn_sum_stream_both, 2)
+
+        btn_sum_mic = QtWidgets.QPushButton("Restart Mic")
+        btn_sum_mic.setMinimumHeight(34)
+        btn_sum_mic.setToolTip("Soft-reconnect Slot 1 Microphone")
+        btn_sum_mic.clicked.connect(lambda: self._restart_single_input(0))
+        m_row.addWidget(btn_sum_mic, 1)
+
+        btn_sum_hard = QtWidgets.QPushButton("Hard Reset Audio")
+        btn_sum_hard.setObjectName("warnBtn")
+        btn_sum_hard.setMinimumHeight(34)
+        btn_sum_hard.setToolTip("Full PortAudio + PulseAudio sink reset (after USB mic replug)")
+        btn_sum_hard.clicked.connect(self._hard_reset_audio)
+        m_row.addWidget(btn_sum_hard, 1)
+
+        self.btn_sum_cam_reconn = QtWidgets.QPushButton("Reconnect Cam")
+        self.btn_sum_cam_reconn.setMinimumHeight(34)
+        self.btn_sum_cam_reconn.setEnabled(False)
+        self.btn_sum_cam_reconn.clicked.connect(self._reconnect_camera)
+        m_row.addWidget(self.btn_sum_cam_reconn, 1)
+
+        layout.addWidget(master_box)
+
+        # Two-column live status cards
+        cards_row = QtWidgets.QHBoxLayout()
+        cards_row.setSpacing(10)
+
+        # --- Audio Summary Card ---
+        audio_card = QtWidgets.QGroupBox("Audio Bridge")
+        ac = QtWidgets.QGridLayout(audio_card)
+        ac.setVerticalSpacing(6)
+
+        self.lbl_sum_audio_state = QtWidgets.QLabel("Idle")
+        self.lbl_sum_audio_state.setStyleSheet("font-weight: 600;")
+        self.btn_sum_audio_toggle = QtWidgets.QPushButton("Start")
+        self.btn_sum_audio_toggle.clicked.connect(self._toggle_audio_bridge)
+        ac.addWidget(QtWidgets.QLabel("Status:"), 0, 0)
+        ac.addWidget(self.lbl_sum_audio_state, 0, 1)
+        ac.addWidget(self.btn_sum_audio_toggle, 0, 2)
+
+        self.lbl_sum_slot1 = QtWidgets.QLabel("Slot 1 (Mic): -")
+        self.lbl_sum_slot1.setObjectName("mutedLabel")
+        self.vu_sum_slot1 = QtWidgets.QProgressBar()
+        self.vu_sum_slot1.setObjectName("vuMeter")
+        self.vu_sum_slot1.setRange(0, 100)
+        self.vu_sum_slot1.setTextVisible(False)
+        ac.addWidget(self.lbl_sum_slot1, 1, 0, 1, 3)
+        ac.addWidget(self.vu_sum_slot1, 2, 0, 1, 3)
+
+        self.lbl_sum_slot2 = QtWidgets.QLabel("Slot 2: -")
+        self.lbl_sum_slot2.setObjectName("mutedLabel")
+        self.vu_sum_slot2 = QtWidgets.QProgressBar()
+        self.vu_sum_slot2.setObjectName("vuMeter")
+        self.vu_sum_slot2.setRange(0, 100)
+        self.vu_sum_slot2.setTextVisible(False)
+        ac.addWidget(self.lbl_sum_slot2, 3, 0, 1, 3)
+        ac.addWidget(self.vu_sum_slot2, 4, 0, 1, 3)
+
+        self.lbl_sum_audio_rec = QtWidgets.QLabel("Recording: Off")
+        self.lbl_sum_audio_rec.setObjectName("mutedLabel")
+        ac.addWidget(self.lbl_sum_audio_rec, 5, 0, 1, 3)
+
+        cards_row.addWidget(audio_card, 1)
+
+        # --- Video Summary Card ---
+        video_card = QtWidgets.QGroupBox("Video Monitor")
+        vc = QtWidgets.QGridLayout(video_card)
+        vc.setVerticalSpacing(6)
+
+        self.lbl_sum_video_state = QtWidgets.QLabel("Idle")
+        self.lbl_sum_video_state.setStyleSheet("font-weight: 600;")
+        self.btn_sum_video_toggle = QtWidgets.QPushButton("Start")
+        self.btn_sum_video_toggle.clicked.connect(self._toggle_video)
+        vc.addWidget(QtWidgets.QLabel("Status:"), 0, 0)
+        vc.addWidget(self.lbl_sum_video_state, 0, 1)
+        vc.addWidget(self.btn_sum_video_toggle, 0, 2)
+
+        self.lbl_sum_cam_info = QtWidgets.QLabel("Camera: -")
+        self.lbl_sum_cam_info.setObjectName("mutedLabel")
+        vc.addWidget(self.lbl_sum_cam_info, 1, 0, 1, 3)
+
+        delay_bar = QtWidgets.QHBoxLayout()
+        self.lbl_sum_delay = QtWidgets.QLabel("Delay: 0.0s")
+        self.lbl_sum_delay.setObjectName("mutedLabel")
+        btn_sd_minus = QtWidgets.QPushButton("-0.5s")
+        btn_sd_minus.setFixedWidth(54)
+        btn_sd_minus.clicked.connect(lambda: self.spin_video_delay.setValue(self.spin_video_delay.value() - 0.5))
+        btn_sd_plus = QtWidgets.QPushButton("+0.5s")
+        btn_sd_plus.setFixedWidth(54)
+        btn_sd_plus.clicked.connect(lambda: self.spin_video_delay.setValue(self.spin_video_delay.value() + 0.5))
+        delay_bar.addWidget(self.lbl_sum_delay, 1)
+        delay_bar.addWidget(btn_sd_minus)
+        delay_bar.addWidget(btn_sd_plus)
+        vc.addLayout(delay_bar, 2, 0, 1, 3)
+
+        self.lbl_sum_video_rec = QtWidgets.QLabel("Recording: Off (Preview Only)")
+        self.lbl_sum_video_rec.setObjectName("mutedLabel")
+        vc.addWidget(self.lbl_sum_video_rec, 3, 0, 1, 3)
+
+        vc.setRowStretch(4, 1)
+        cards_row.addWidget(video_card, 1)
+
+        layout.addLayout(cards_row)
+
+        # Quick Encode Strip
+        enc_bar = QtWidgets.QHBoxLayout()
+        self.lbl_sum_latest_cap = QtWidgets.QLabel("Latest capture: None")
+        self.lbl_sum_latest_cap.setObjectName("mutedLabel")
+        enc_bar.addWidget(self.lbl_sum_latest_cap, 1)
+
+        self.btn_sum_encode_latest = QtWidgets.QPushButton("Encode Latest Capture")
+        self.btn_sum_encode_latest.clicked.connect(self._encode_latest_from_summary)
+        enc_bar.addWidget(self.btn_sum_encode_latest)
+        layout.addLayout(enc_bar)
+        layout.addStretch()
+        return tab
 
     def _build_audio_tab(self) -> QtWidgets.QWidget:
         tab = QtWidgets.QWidget()
@@ -309,21 +451,23 @@ class MainWindow(QtWidgets.QMainWindow):
         cam_row.addWidget(btn_refresh_cam)
         layout.addLayout(cam_row)
 
-        # Actions row
+        # Actions row (viewing video does NOT auto-record; recording is toggled explicitly)
         act_row = QtWidgets.QHBoxLayout()
         self.btn_video_toggle = QtWidgets.QPushButton("Start Video Monitor")
         self.btn_video_toggle.setObjectName("primaryBtn")
         self.btn_video_toggle.clicked.connect(self._toggle_video)
         act_row.addWidget(self.btn_video_toggle)
 
+        self.btn_video_rec = QtWidgets.QPushButton("Start Video Recording")
+        self.btn_video_rec.setToolTip("Record raw MJPEG + hardware timestamps (starts monitor automatically if idle)")
+        self.btn_video_rec.clicked.connect(self._toggle_video_recording)
+        act_row.addWidget(self.btn_video_rec)
+
         self.btn_video_reconnect = QtWidgets.QPushButton("Reconnect Camera")
         self.btn_video_reconnect.setEnabled(False)
         self.btn_video_reconnect.clicked.connect(self._reconnect_camera)
         act_row.addWidget(self.btn_video_reconnect)
 
-        self.chk_video_record = QtWidgets.QCheckBox("Record Raw MJPEG")
-        self.chk_video_record.setChecked(True)
-        act_row.addWidget(self.chk_video_record)
         act_row.addStretch()
         layout.addLayout(act_row)
 
@@ -501,6 +645,68 @@ class MainWindow(QtWidgets.QMainWindow):
         worker.start()
 
     # ==================================================================
+    # Master / Summary Coordinated Actions
+    # ==================================================================
+    def _is_video_running(self) -> bool:
+        return self.video_session is not None and self.video_session.is_running
+
+    def _is_video_recording(self) -> bool:
+        return self.video_session is not None and self.video_session.is_recording
+
+    def _toggle_stream_both(self) -> None:
+        if self.audio_service.is_running or self._is_video_running():
+            self._stop_all()
+            return
+
+        logger.info("Starting both Audio Bridge and Video Monitor (preview only)...")
+        if not self.audio_service.is_running:
+            self._run_bg(lambda: self.audio_service.start(auto_skip_invalid=True), "Start Audio Bridge")
+        if not self._is_video_running():
+            self._start_video(start_recording=False)
+
+    def _toggle_record_both(self) -> None:
+        """
+        Master Record button:
+        - If either audio or video is recording: stops both recordings (keeping live preview/bridge running).
+        - If neither is recording: automatically starts Audio Bridge & Video Monitor if idle, and starts BOTH recordings!
+        """
+        if self.audio_service.recorder.active or self._is_video_recording():
+            logger.info("Stopping synchronized Audio + Video recording...")
+            if self.audio_service.recorder.active:
+                self.audio_service.recorder.stop()
+            if self._is_video_recording() and self.video_session is not None:
+                self.video_session.stop_recording()
+                self._refresh_capture_dirs()
+            return
+
+        logger.info("Master Record triggered: starting Audio + Video streams and recording both...")
+        fmt = self.combo_rec_fmt.currentText()
+
+        # 1. Start Video (with recording enabled immediately if starting fresh, or toggle on if already viewing)
+        if self._is_video_running() and self.video_session is not None:
+            self.video_session.start_recording()
+        else:
+            self._start_video(start_recording=True)
+
+        # 2. Start Audio Bridge (if idle) then start audio recording
+        def _ensure_audio_and_record() -> None:
+            if not self.audio_service.is_running:
+                self.audio_service.start(auto_skip_invalid=True)
+            if not self.audio_service.recorder.active:
+                self.audio_service.recorder.start(override_format=fmt)
+
+        self._run_bg(_ensure_audio_and_record, "Start Audio + Recording")
+
+    def _encode_latest_from_summary(self) -> None:
+        self._refresh_capture_dirs()
+        if self.combo_capture_dir.count() == 0:
+            logger.warning("No raw capture folders found in recordings/ to encode.")
+            return
+        self.combo_capture_dir.setCurrentIndex(0)
+        self.tabs.setCurrentIndex(3)  # Switch to Encode MP4 tab
+        self._start_encode()
+
+    # ==================================================================
     # Audio Bridge Actions
     # ==================================================================
     def _refresh_audio_sources(self) -> None:
@@ -515,7 +721,6 @@ class MainWindow(QtWidgets.QMainWindow):
             for src in self._audio_sources:
                 combo.addItem(f"{src['label']}  [{src['name']}]", src["name"])
 
-            # Select matching configured value
             matched_idx = combo.findData(current_target)
             if matched_idx < 0 and current_target not in ("skip", "default"):
                 combo.addItem(f"[Not Found] {current_target}", current_target)
@@ -544,7 +749,9 @@ class MainWindow(QtWidgets.QMainWindow):
         def _action() -> None:
             ok = self.audio_service.restart_input(slot_idx)
             if not ok:
-                raise RuntimeError(f"Slot {slot_idx + 1} failed to reconnect. Check if mic is plugged in or try Hard Reset.")
+                raise RuntimeError(
+                    f"Slot {slot_idx + 1} failed to reconnect. Check if mic is plugged in or try Hard Reset."
+                )
 
         self._run_bg(_action, f"Restart Slot {slot_idx + 1}")
 
@@ -579,10 +786,16 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _toggle_audio_recording(self) -> None:
         fmt = self.combo_rec_fmt.currentText()
-        try:
-            self.audio_service.toggle_recording(fmt=fmt)
-        except Exception as exc:
-            logger.error("Audio recording toggle error: %s", exc)
+        if self.audio_service.recorder.active:
+            self.audio_service.recorder.stop()
+            return
+
+        def _ensure_and_rec() -> None:
+            if not self.audio_service.is_running:
+                self.audio_service.start(auto_skip_invalid=True)
+            self.audio_service.recorder.start(override_format=fmt)
+
+        self._run_bg(_ensure_and_rec, "Start Audio Recording")
 
     def _save_audio_config(self) -> None:
         try:
@@ -610,16 +823,17 @@ class MainWindow(QtWidgets.QMainWindow):
         logger.info("Detected %d V4L2 USB camera(s).", len(self._cameras))
 
     def _toggle_video(self) -> None:
-        if self.video_session is not None and self.video_session.is_running:
+        if self._is_video_running():
             self._stop_video()
             return
+        self._start_video(start_recording=False)
 
+    def _start_video(self, start_recording: bool = False) -> bool:
         cam = self.combo_camera.currentData()
         if not cam:
             logger.warning("Cannot start video monitor: no V4L2 camera selected.")
-            return
+            return False
 
-        # Save chosen camera to config
         self.video_config.set("camera", "name", cam["name"])
         self.video_config.set("camera", "bus", str(cam["bus"]))
         self.video_config.set("camera", "device", str(cam["dev"]))
@@ -638,7 +852,7 @@ class MainWindow(QtWidgets.QMainWindow):
             target_bus=cam["bus"],
             target_dev=cam["dev"],
             config=self.video_config,
-            record=self.chk_video_record.isChecked(),
+            record=start_recording,
             on_frame=self.video_window.push_frame,
             on_stats=lambda st: self._video_stats_signal.emit(st),
             on_stopped=lambda: self._video_stopped_signal.emit(),
@@ -655,15 +869,26 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as exc:
             logger.error("Failed to start video session: %s", exc)
             self._stop_video()
-            return
+            return False
 
         self.btn_video_toggle.setText("Stop Video Monitor")
         self.btn_video_toggle.setObjectName("dangerBtn")
         self.btn_video_toggle.style().polish(self.btn_video_toggle)
         self.btn_video_reconnect.setEnabled(True)
+        self.btn_sum_cam_reconn.setEnabled(True)
         self.btn_video_borders.setEnabled(True)
         self.btn_video_fullscreen.setEnabled(True)
-        self.chk_video_record.setEnabled(False)
+        return True
+
+    def _toggle_video_recording(self) -> None:
+        if self._is_video_running() and self.video_session is not None:
+            if self.video_session.is_recording:
+                self.video_session.stop_recording()
+                self._refresh_capture_dirs()
+            else:
+                self.video_session.start_recording()
+        else:
+            self._start_video(start_recording=True)
 
     def _stop_video(self) -> None:
         session = self.video_session
@@ -683,9 +908,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_video_toggle.setObjectName("primaryBtn")
         self.btn_video_toggle.style().polish(self.btn_video_toggle)
         self.btn_video_reconnect.setEnabled(False)
+        self.btn_sum_cam_reconn.setEnabled(False)
         self.btn_video_borders.setEnabled(False)
         self.btn_video_fullscreen.setEnabled(False)
-        self.chk_video_record.setEnabled(True)
         self.lbl_video_stats.setText("Status: Idle")
 
     def _reconnect_camera(self) -> None:
@@ -699,10 +924,14 @@ class MainWindow(QtWidgets.QMainWindow):
     @QtCore.pyqtSlot(object)
     def _apply_video_stats(self, st: video_stream.VideoStats) -> None:
         state = "Connected" if st.connected else "Reconnecting..."
-        rec_info = f" | Size: {st.file_size_mb:.1f} MB" if st.recording else " | Preview only"
+        rec_info = (
+            f" | REC: {st.file_size_mb:.1f} MB ({st.recorded_frames} frames)"
+            if st.recording
+            else " | Preview only"
+        )
         self.lbl_video_stats.setText(
             f"{state} ({st.width}x{st.height}) | Tgt: {st.target_delay_sec:.1f}s | "
-            f"Real: {st.actual_delay_sec:.2f}s | Frames: {st.frames_captured}{rec_info}"
+            f"Real: {st.actual_delay_sec:.2f}s{rec_info}"
         )
 
     # ==================================================================
@@ -717,6 +946,13 @@ class MainWindow(QtWidgets.QMainWindow):
             self.combo_capture_dir.addItem(str(d))
         if current_text and self.combo_capture_dir.findText(current_text) >= 0:
             self.combo_capture_dir.setCurrentText(current_text)
+
+        if dirs:
+            self.lbl_sum_latest_cap.setText(f"Latest capture: {dirs[0].name}")
+            self.btn_sum_encode_latest.setEnabled(True)
+        else:
+            self.lbl_sum_latest_cap.setText("Latest capture: None")
+            self.btn_sum_encode_latest.setEnabled(False)
 
     def _browse_capture_dir(self) -> None:
         folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Select Raw Capture Folder", "recordings")
@@ -770,18 +1006,32 @@ class MainWindow(QtWidgets.QMainWindow):
         self.encode_worker = None
 
     # ==================================================================
-    # Periodic Status Polling (Meters & Pills)
+    # Periodic Status Polling (Meters, Pills & Summary Cards)
     # ==================================================================
+    @staticmethod
+    def _rms_to_vu(rms: float) -> int:
+        if rms > 1e-6:
+            db = 20.0 * math.log10(min(1.0, rms))
+            return int(max(0.0, min(100.0, (db + 60.0) * (100.0 / 60.0))))
+        return 0
+
     def _poll_status(self) -> None:
         st = self.audio_service.get_status()
-        running = st["running"]
+        audio_running = st["running"]
+        audio_rec = st["recording"]
+        video_running = self._is_video_running()
+        video_rec = self._is_video_recording()
+        any_rec = audio_rec or video_rec
 
-        # Audio toggle button & pill
-        if running:
+        # Audio toggle buttons & pill
+        if audio_running:
             if self.btn_audio_toggle.text() != "Stop Audio Bridge":
                 self.btn_audio_toggle.setText("Stop Audio Bridge")
                 self.btn_audio_toggle.setObjectName("dangerBtn")
                 self.btn_audio_toggle.style().polish(self.btn_audio_toggle)
+            self.btn_sum_audio_toggle.setText("Stop")
+            self.lbl_sum_audio_state.setText(f"Live ({st['sink_name']})")
+            self.lbl_sum_audio_state.setStyleSheet("color: #4ade80; font-weight: 600;")
             self.pill_audio.setText("Audio: Live")
             self.pill_audio.setStyleSheet(
                 "background-color: #143322; border: 1px solid #22c55e; border-radius: 10px; padding: 3px 10px; color: #86efac;"
@@ -791,60 +1041,116 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.btn_audio_toggle.setText("Start Audio Bridge")
                 self.btn_audio_toggle.setObjectName("primaryBtn")
                 self.btn_audio_toggle.style().polish(self.btn_audio_toggle)
+            self.btn_sum_audio_toggle.setText("Start")
+            self.lbl_sum_audio_state.setText("Idle")
+            self.lbl_sum_audio_state.setStyleSheet("color: #9ba3b0; font-weight: 600;")
             self.pill_audio.setText("Audio: Idle")
             self.pill_audio.setStyleSheet("")
 
-        # Recording button & pill
-        if st["recording"]:
+        # Audio recording button & summary label
+        if audio_rec:
+            rec_name = Path(st["recording_path"]).name if st["recording_path"] else ""
             self.btn_audio_rec.setText("Stop Audio Recording")
-            self.lbl_audio_rec_path.setText(Path(st["recording_path"]).name if st["recording_path"] else "")
-            self.pill_rec.setText("Rec: ON")
-            self.pill_rec.setStyleSheet(
-                "background-color: #3b1414; border: 1px solid #ef4444; border-radius: 10px; padding: 3px 10px; color: #fca5a5;"
-            )
+            self.lbl_audio_rec_path.setText(rec_name)
+            self.lbl_sum_audio_rec.setText(f"Recording ({st['recording_format'].upper()}): {rec_name}")
+            self.lbl_sum_audio_rec.setStyleSheet("color: #fca5a5; font-size: 12px;")
         else:
             self.btn_audio_rec.setText("Start Audio Recording")
-            self.pill_rec.setText("Rec: Off")
-            self.pill_rec.setStyleSheet("")
+            self.lbl_sum_audio_rec.setText("Recording: Off")
+            self.lbl_sum_audio_rec.setStyleSheet("color: #8f96a3; font-size: 12px;")
 
-        # Per-slot status & VU meters
+        # Per-slot status & VU meters (both Audio tab & Summary tab)
+        sum_slot_labels = (self.lbl_sum_slot1, self.lbl_sum_slot2)
+        sum_slot_vus = (self.vu_sum_slot1, self.vu_sum_slot2)
         for idx, slot in enumerate(st["slots"]):
             sw = self._slot_widgets[idx]
             if slot["active"]:
                 sw["status"].setText("Active")
                 sw["status"].setStyleSheet("color: #4ade80; font-size: 12px;")
+                state_str = "Active"
             elif slot["last_error"]:
                 sw["status"].setText("Error")
                 sw["status"].setStyleSheet("color: #f87171; font-size: 12px;")
                 sw["status"].setToolTip(slot["last_error"])
+                state_str = "Error"
             else:
                 sw["status"].setText("Standby")
                 sw["status"].setStyleSheet("color: #8f96a3; font-size: 12px;")
+                state_str = "Standby"
 
-            # Convert linear RMS to perceptual 0-100 scale
-            rms = float(slot["rms"])
-            if rms > 1e-6:
-                db = 20.0 * math.log10(min(1.0, rms))
-                level = int(max(0.0, min(100.0, (db + 60.0) * (100.0 / 60.0))))
-            else:
-                level = 0
+            level = self._rms_to_vu(float(slot["rms"]))
             sw["vu"].setValue(level)
 
-        # Video pill
-        if self.video_session is not None and self.video_session.is_running:
-            if self.video_session.stats.connected:
+            short_label = slot["source_label"] or slot["source_name"]
+            if len(short_label) > 36:
+                short_label = short_label[:33] + "..."
+            prefix = "Slot 1 (Mic)" if idx == 0 else "Slot 2"
+            sum_slot_labels[idx].setText(f"{prefix}: {short_label} [{state_str}]")
+            sum_slot_vus[idx].setValue(level)
+
+        # Video pill & Summary Video Card
+        if video_running and self.video_session is not None:
+            vst = self.video_session.stats
+            self.btn_sum_video_toggle.setText("Stop")
+            self.btn_video_rec.setText("Stop Video Recording" if video_rec else "Start Video Recording")
+            if vst.connected:
                 self.pill_video.setText("Video: Live")
                 self.pill_video.setStyleSheet(
                     "background-color: #143322; border: 1px solid #22c55e; border-radius: 10px; padding: 3px 10px; color: #86efac;"
                 )
+                self.lbl_sum_video_state.setText(f"Live ({vst.width}x{vst.height})")
+                self.lbl_sum_video_state.setStyleSheet("color: #4ade80; font-weight: 600;")
             else:
                 self.pill_video.setText("Video: Waiting")
                 self.pill_video.setStyleSheet(
                     "background-color: #3a2a10; border: 1px solid #f59e0b; border-radius: 10px; padding: 3px 10px; color: #fcd34d;"
                 )
+                self.lbl_sum_video_state.setText("Reconnecting...")
+                self.lbl_sum_video_state.setStyleSheet("color: #fcd34d; font-weight: 600;")
+
+            cam_name = vst.camera_name or (self.combo_camera.currentText().split("  (")[0] if self.combo_camera.count() else "-")
+            self.lbl_sum_cam_info.setText(f"Camera: {cam_name}")
+            self.lbl_sum_delay.setText(f"Delay: {vst.target_delay_sec:.1f}s (real {vst.actual_delay_sec:.2f}s)")
+            if video_rec:
+                self.lbl_sum_video_rec.setText(f"Recording: {vst.file_size_mb:.1f} MB ({vst.recorded_frames} frames)")
+                self.lbl_sum_video_rec.setStyleSheet("color: #fca5a5; font-size: 12px;")
+            else:
+                self.lbl_sum_video_rec.setText("Recording: Off (Preview Only)")
+                self.lbl_sum_video_rec.setStyleSheet("color: #8f96a3; font-size: 12px;")
         else:
+            self.btn_sum_video_toggle.setText("Start")
+            self.btn_video_rec.setText("Start Video Recording")
             self.pill_video.setText("Video: Idle")
             self.pill_video.setStyleSheet("")
+            self.lbl_sum_video_state.setText("Idle")
+            self.lbl_sum_video_state.setStyleSheet("color: #9ba3b0; font-weight: 600;")
+            cam_text = self.combo_camera.currentText().split("  (")[0] if self.combo_camera.count() else "None"
+            self.lbl_sum_cam_info.setText(f"Camera: {cam_text}")
+            self.lbl_sum_delay.setText(f"Delay: {self.spin_video_delay.value():.1f}s")
+            self.lbl_sum_video_rec.setText("Recording: Off (Preview Only)")
+            self.lbl_sum_video_rec.setStyleSheet("color: #8f96a3; font-size: 12px;")
+
+        # Master Summary buttons & Global Rec Pill
+        if audio_running or video_running:
+            self.btn_sum_stream_both.setText("Stop Audio + Video")
+        else:
+            self.btn_sum_stream_both.setText("Start Audio + Video")
+
+        if any_rec:
+            rec_parts = []
+            if audio_rec:
+                rec_parts.append("A")
+            if video_rec:
+                rec_parts.append("V")
+            self.pill_rec.setText(f"Rec: {'+'.join(rec_parts)}")
+            self.pill_rec.setStyleSheet(
+                "background-color: #3b1414; border: 1px solid #ef4444; border-radius: 10px; padding: 3px 10px; color: #fca5a5;"
+            )
+            self.btn_sum_record_both.setText("Stop Recording (A + V)")
+        else:
+            self.pill_rec.setText("Rec: Off")
+            self.pill_rec.setStyleSheet("")
+            self.btn_sum_record_both.setText("Record Audio + Video")
 
     # ==================================================================
     # Live Logs Panel

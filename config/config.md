@@ -1,6 +1,8 @@
 # Configuration Guide (`config/`)
 
-This guide details all runtime configuration parameters for the video capture engine, the delayed playback monitor, the hardware-synced video encoder, and the real-time audio bridge. Missing configuration files are automatically scaffolded with default templates upon first execution.
+This guide details all runtime configuration parameters for the video capture engine (`video_stream.py`), the real-time audio bridge (`audio_stream.py`), the combined CLI (`stream_cli.py`), the PyQt5 GUI (`app.py`), and the standalone hardware-synced encoder (`encode.py`). Missing configuration files are automatically scaffolded with default templates upon first execution.
+
+> **Note:** Opening the delayed video monitor starts in **preview-only** mode and does not write to disk until recording is explicitly started (via the GUI **Record Audio + Video** / **Start Video Recording** buttons, the `rec` CLI command, or the `C` hotkey).
 
 ---
 

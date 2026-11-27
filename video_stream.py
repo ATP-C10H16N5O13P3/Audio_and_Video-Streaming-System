@@ -409,19 +409,20 @@ class VideoStats:
     actual_delay_sec: float = 0.0
     file_size_mb: float = 0.0
     frames_captured: int = 0
+    recorded_frames: int = 0
     recording: bool = False
     save_dir: str = ""
 
 
 class VideoCaptureSession:
-    """Runs V4L2 capture, recording, and delayed frame buffering on a background thread."""
+    """Runs V4L2 capture, optional live-toggleable recording, and delayed frame buffering on a background thread."""
 
     def __init__(
         self,
         target_bus: int,
         target_dev: int,
         config: configparser.ConfigParser,
-        record: bool = True,
+        record: bool = False,
         on_frame: Optional[Callable[[Any, int, int], None]] = None,
         on_stats: Optional[Callable[[VideoStats], None]] = None,
         on_stopped: Optional[Callable[[], None]] = None,
@@ -429,7 +430,7 @@ class VideoCaptureSession:
         self.target_bus = target_bus
         self.target_dev = target_dev
         self.config = config
-        self.record = record
+        self._initial_record = record
         self.on_frame = on_frame
         self.on_stats = on_stats
         self.on_stopped = on_stopped
@@ -447,15 +448,24 @@ class VideoCaptureSession:
         self._delay_sec = config.getfloat("display", "initial_delay_sec", fallback=0.0)
 
         self._lock = threading.Lock()
+        self._rec_lock = threading.Lock()
+        self._recording = False
+        self._out_file: Any = None
+        self._ts_file: Any = None
         self._stop_event = threading.Event()
         self._reconnect_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.save_dir: str = ""
-        self.stats = VideoStats(target_delay_sec=self._delay_sec, recording=record)
+        self.stats = VideoStats(target_delay_sec=self._delay_sec, recording=False)
 
     @property
     def is_running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
+
+    @property
+    def is_recording(self) -> bool:
+        with self._rec_lock:
+            return self._recording
 
     @property
     def delay_sec(self) -> float:
@@ -470,6 +480,67 @@ class VideoCaptureSession:
 
     def adjust_delay(self, delta: float) -> float:
         return self.set_delay(self.delay_sec + delta)
+
+    def start_recording(self) -> str:
+        """Start writing raw MJPEG + V4L2 timestamps to a new capture folder without interrupting preview."""
+        with self._rec_lock:
+            if self._recording:
+                return self.save_dir
+            base_dir = self.config.get("recording", "output_base_dir", fallback="recordings")
+            dir_prefix = self.config.get("recording", "dir_prefix", fallback="capture_")
+            timestamp_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            self.save_dir = os.path.join(base_dir, f"{dir_prefix}{timestamp_str}")
+            os.makedirs(self.save_dir, exist_ok=True)
+            out_filename = os.path.join(
+                self.save_dir,
+                self.config.get("recording", "video_filename", fallback="video.mjpeg"),
+            )
+            ts_filename = os.path.join(
+                self.save_dir,
+                self.config.get("recording", "timestamps_filename", fallback="timestamps.txt"),
+            )
+            self._out_file = open(out_filename, "wb")
+            self._ts_file = open(ts_filename, "w", encoding="utf-8")
+            self._recording = True
+            self.stats.recording = True
+            self.stats.save_dir = self.save_dir
+            self.stats.file_size_mb = 0.0
+            self.stats.recorded_frames = 0
+            logger.info("Started video recording to '%s/'", self.save_dir)
+            return self.save_dir
+
+    def stop_recording(self) -> str:
+        """Flush and close active raw video recording files while keeping preview alive."""
+        with self._rec_lock:
+            if not self._recording:
+                return ""
+            self._recording = False
+            self.stats.recording = False
+            saved_dir = self.save_dir
+            recorded_frames = self.stats.recorded_frames
+            if self._out_file is not None:
+                try:
+                    self._out_file.flush()
+                    self._out_file.close()
+                except OSError:
+                    pass
+                self._out_file = None
+            if self._ts_file is not None:
+                try:
+                    self._ts_file.flush()
+                    self._ts_file.close()
+                except OSError:
+                    pass
+                self._ts_file = None
+            logger.info("Stopped video recording. Saved '%s/' (%d frames)", saved_dir, recorded_frames)
+            return saved_dir
+
+    def toggle_recording(self) -> bool:
+        if self.is_recording:
+            self.stop_recording()
+            return False
+        self.start_recording()
+        return True
 
     def request_reconnect(self) -> None:
         logger.info("Manual camera reconnect requested.")
@@ -490,31 +561,13 @@ class VideoCaptureSession:
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=join_timeout)
         self._thread = None
+        self.stop_recording()
 
     def _run_loop(self) -> None:
-        out_file = None
-        ts_file = None
-
-        if self.record:
-            base_dir = self.config.get("recording", "output_base_dir", fallback="recordings")
-            dir_prefix = self.config.get("recording", "dir_prefix", fallback="capture_")
-            timestamp_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            self.save_dir = os.path.join(base_dir, f"{dir_prefix}{timestamp_str}")
-            os.makedirs(self.save_dir, exist_ok=True)
-            out_filename = os.path.join(
-                self.save_dir,
-                self.config.get("recording", "video_filename", fallback="video.mjpeg"),
-            )
-            ts_filename = os.path.join(
-                self.save_dir,
-                self.config.get("recording", "timestamps_filename", fallback="timestamps.txt"),
-            )
-            out_file = open(out_filename, "wb")
-            ts_file = open(ts_filename, "w", encoding="utf-8")
-            self.stats.save_dir = self.save_dir
-            logger.info("Recording video session to '%s/'", self.save_dir)
+        if self._initial_record:
+            self.start_recording()
         else:
-            logger.info("Starting video monitor (preview only, recording disabled).")
+            logger.info("Starting video monitor (preview only; recording is off until started).")
 
         frame_buffer: Deque[Tuple[float, Any]] = collections.deque(maxlen=self.max_buffer_frames)
         cap: Optional[V4L2MJPEGCapture] = None
@@ -591,10 +644,12 @@ class VideoCaptureSession:
                         break
                     capture_time = time.time()
 
-                    if out_file is not None and ts_file is not None:
-                        out_file.write(raw_mjpeg)
-                        ts_file.write(f"{v4l2_ts:.6f}\n")
-                        self.stats.file_size_mb = out_file.tell() / (1024 * 1024)
+                    with self._rec_lock:
+                        if self._recording and self._out_file is not None and self._ts_file is not None:
+                            self._out_file.write(raw_mjpeg)
+                            self._ts_file.write(f"{v4l2_ts:.6f}\n")
+                            self.stats.file_size_mb = self._out_file.tell() / (1024 * 1024)
+                            self.stats.recorded_frames += 1
 
                     self.stats.frames_captured += 1
 
@@ -643,21 +698,8 @@ class VideoCaptureSession:
         finally:
             if cap is not None:
                 cap.stop()
-            if out_file is not None:
-                try:
-                    out_file.flush()
-                    out_file.close()
-                except OSError:
-                    pass
-            if ts_file is not None:
-                try:
-                    ts_file.flush()
-                    ts_file.close()
-                except OSError:
-                    pass
+            self.stop_recording()
             self.stats.connected = False
-            if self.record and self.save_dir:
-                logger.info("Video recording safely saved in: '%s/' (%d frames)", self.save_dir, self.stats.frames_captured)
             if self.on_stopped is not None:
                 try:
                     self.on_stopped()
@@ -786,6 +828,8 @@ def create_video_window(
                 self.toggle_fullscreen()
             elif key == QtCore.Qt.Key_R and self.session:
                 self.session.request_reconnect()
+            elif key == QtCore.Qt.Key_C and self.session:
+                self.session.toggle_recording()
 
         def closeEvent(self, event: Any) -> None:
             if self._on_close:
@@ -818,9 +862,10 @@ def run_stream(target_bus: int, target_dev: int, config: configparser.ConfigPars
     session_ref: Dict[str, Optional[VideoCaptureSession]] = {"session": None}
 
     def _on_stats(st: VideoStats) -> None:
+        rec_tag = f"REC {st.file_size_mb:05.1f}MB" if st.recording else "PREVIEW"
         sys.stdout.write(
-            f"\r[>] Tgt: {st.target_delay_sec:04.1f}s | Real: {st.actual_delay_sec:05.2f}s | "
-            f"Size: {st.file_size_mb:05.1f}MB [Keys: +/-, b, f, r, q]   "
+            f"\r[>] {rec_tag} | Tgt: {st.target_delay_sec:04.1f}s | Real: {st.actual_delay_sec:05.2f}s "
+            f"[Keys: +/-, b, f, c=rec, r=reconn, q]   "
         )
         sys.stdout.flush()
 
@@ -834,7 +879,7 @@ def run_stream(target_bus: int, target_dev: int, config: configparser.ConfigPars
         target_bus=target_bus,
         target_dev=target_dev,
         config=config,
-        record=True,
+        record=False,
         on_frame=win.push_frame,
         on_stats=_on_stats,
     )

@@ -10,13 +10,12 @@ Made for RLdragon / the Research and Theorize Mythology Club to stream/share scr
 
 ### Key Features
 
-* **Minimalistic GUI Control Panel (`app.py`):** Unified PyQt5 dark-mode dashboard controlling the Audio Bridge, Delayed Video Monitor, MP4 Encoder, and a filterable live log viewer.
+* **Minimalistic GUI Control Panel (`app.py`):** Unified PyQt5 dark-mode dashboard with a **Summary** page to manage everything at a glance, plus dedicated tabs for Audio Bridge, Video Monitor, MP4 Encoder, and a filterable live log viewer.
+* **Synchronized Master Record (`Record Audio + Video`):** Clicking Record automatically starts both the Audio Bridge and Video Monitor (if idle) and records both audio and raw MJPEG video simultaneously. Stopping recording keeps your live stream/preview running.
+* **Preview-First Video Monitor:** Viewing the delayed video monitor does **not** automatically record to disk until you explicitly start recording.
 * **One-Click Microphone Reconnect:** Soft-restart any input slot (e.g. Slot 1 Microphone) without dropping the bridge or other inputs, plus a **Hard Reset Audio** button that re-initializes PortAudio & PulseAudio/PipeWire sinks after USB mic replugs or daemon restarts.
-* **Hardware Timestamps:** Physical V4L2 driver timestamps directly from `v4l2_buffer` eliminate user-space jitter.
-* **Drift-Free CFR/VFR Encoding:** Generates standards-compliant MP4s with microsecond-accurate Matroska V2 timecodes.
-* **Zero-Loss Processing:** Direct in-memory MJPEG extraction (`0xFFD8`/`0xFFD9`) piped into FFmpeg without disk spam.
-* **Threaded Non-Blocking Architecture:** Dedicated threads for V4L2 capture, audio recording (`.mp3` / `.wav`), and background MP4 encoding keep the UI and real-time audio callbacks glitch-free.
-* **Wayland Delayed Monitor:** Borderless, adjustable real-time delayed playback window via PyQt5 with automatic USB port-locked reconnection.
+* **Combined Audio + Video CLI (`stream_cli.py`):** Manage both Audio Bridge and Video Monitor from one interactive terminal, while keeping video encoding separate (`encode.py`).
+* **Hardware Timestamps & Drift-Free CFR/VFR Encoding:** Physical V4L2 driver timestamps (`v4l2_buffer`) combined with Matroska V2 timecodes (`mkvmerge`) and zero-overhead MJPEG piping into FFmpeg.
 
 ---
 
@@ -24,15 +23,17 @@ Made for RLdragon / the Research and Theorize Mythology Club to stream/share scr
 
 ```text
 .
-├── app.py                    # Minimalistic PyQt5 GUI control panel (Audio, Video, Encode, Logs)
-├── audio_stream.py           # PulseAudio/PipeWire multi-input bridge & recorder (CLI + library)
-├── video_stream.py           # Threaded V4L2 MJPEG capture & delayed monitor (CLI + library)
-├── encode.py                 # Precision V4L2 MJPEG CFR/VFR encoder (CLI + library)
+├── app.py                    # Minimalistic PyQt5 GUI (Summary, Audio, Video, Encode, Logs)
+├── stream_cli.py             # Combined Audio + Video interactive CLI
+├── encode.py                 # Standalone precision V4L2 MJPEG CFR/VFR encoder
+├── audio_stream.py           # PulseAudio/PipeWire multi-input audio bridge engine
+├── video_stream.py           # Threaded V4L2 MJPEG capture & delayed monitor engine
+├── av-stream-control.desktop # Desktop launcher for app.py
 ├── core/
 │   ├── config_manager.py     # Atomic INI config loader/saver
 │   └── logging_setup.py      # Centralized structured logging + thread-safe GUI log bus
 ├── gui/
-│   ├── main_window.py        # Main PyQt5 control panel window
+│   ├── main_window.py        # Main PyQt5 control panel window (Summary + tabs + Logs)
 │   └── styles.py             # Minimalistic dark theme stylesheet
 ├── config/
 │   ├── audio.config          # Audio routing, mix volumes/delays & recording settings
@@ -82,35 +83,45 @@ sudo usermod -a -G video $USER  # Log out and back in to apply
 python3 app.py   # or `pyv app.py` if using the pyv environment
 ```
 
-> **Note (Wayland + OpenCV):** `app.py` and `video_stream.py` automatically configure `QT_QPA_PLATFORM=wayland` on Wayland sessions and initialize PyQt5's own Qt plugins before importing `cv2`, preventing `opencv-python` from hijacking `QT_QPA_PLATFORM_PLUGIN_PATH`.
+> **Note (Wayland + OpenCV):** `app.py`, `stream_cli.py`, and `video_stream.py` automatically configure `QT_QPA_PLATFORM=wayland` on Wayland sessions and initialize PyQt5's own Qt plugins before importing `cv2`, preventing `opencv-python` from hijacking `QT_QPA_PLATFORM_PLUGIN_PATH`.
 
-* **Audio Bridge Tab:** Start/stop the virtual null-sink, pick input devices for Slot 1 (Mic) & Slot 2 (Desktop/Loopback), adjust live volume & sync delay, toggle MP3/WAV recording, and click **Restart Mic** (soft reconnect) or **Hard Reset Audio** (full PortAudio + sink re-init after USB replug).
-* **Video Monitor Tab:** Pick a V4L2 camera, toggle raw MJPEG recording, adjust live playback delay, toggle borders/fullscreen, or click **Reconnect Camera**.
-* **Encode MP4 Tab:** Select any raw capture folder from `recordings/`, configure CFR/VFR mode, FPS, CRF, and preset, and encode in the background with live progress & cancel support.
-* **Logs Panel:** Always-visible, filterable (`ALL` / `INFO+` / `WARN+` / `ERROR` and by subsystem) live logs with clear and export buttons.
+* **Summary Tab (Default):** Manage everything in one place — **Record Audio + Video** (auto-starts both audio & video and records both), **Start/Stop Audio + Video** (preview/live mode without auto-recording), **Restart Mic**, **Hard Reset Audio**, **Reconnect Cam**, live VU meters, delay `+/-0.5s` buttons, and **Encode Latest Capture**.
+* **Audio Bridge Tab:** Full control over Slot 1 (Mic) & Slot 2 (Desktop/Loopback), live volume sliders, sync delays (ms), per-slot restart, recording format (`mp3`/`wav`), and config persistence.
+* **Video Monitor Tab:** Pick a V4L2 camera, open the delayed preview window (does **not** auto-record), toggle video recording live, adjust delay, toggle borders/fullscreen, or reconnect the camera.
+* **Encode MP4 Tab:** Select any raw capture folder from `recordings/`, configure CFR/VFR mode, FPS, CRF, and preset, and encode in the background with progress & cancel support.
+* **Logs Panel:** Always-visible, filterable (`ALL` / `INFO+` / `WARN+` / `ERROR` and by subsystem) live logs with Clear and Export buttons.
 
-#### Option B: Standalone CLI Tools
+---
 
-##### 1. Audio Routing (`audio_stream.py`)
+#### Option B: Combined Audio + Video CLI (`stream_cli.py`)
+
+Control both the Audio Bridge and Delayed Video Monitor from a single terminal (preview does not auto-record):
 
 ```bash
-python3 audio_stream.py
+python3 stream_cli.py   # or `pyv stream_cli.py`
 ```
+
+Optional flags:
+* `--no-audio` — Do not auto-start Audio Bridge on launch
+* `--no-video` — Do not auto-start Video Monitor on launch
+* `--audio-only` — Run headless audio-only mode without Qt
+* `--record` — Immediately start recording both audio and video on launch
 
 Interactive commands:
-* `rec [wav|mp3]` — Start/stop audio recording
-* `set` — Reconfigure input slots
+* `start` / `stop` — Start or stop both Audio Bridge & Video Monitor (preview only)
+* `audio start | stop` — Control Audio Bridge individually
+* `video start | stop` — Control Video Monitor individually (preview only)
+* `rec [all|audio|video] [mp3|wav]` — Toggle recording (`rec` starts/stops **both** audio & video, auto-starting streams if idle)
 * `restart [1|2|all|hard]` — Restart microphone/input connection (`1` = Slot 1 Mic, `hard` = full PortAudio reset)
-* `vol <1|2> <value>` — Adjust slot volume live (e.g. `vol 1 1.2`)
-* `ls` — List available PulseAudio/PipeWire sources
-* `status` — Show live bridge & slot metrics
+* `cam [select|reconnect]` — Select camera or force reconnect
+* `delay <sec>` — Adjust live video monitor delay (e.g. `delay 1.5`)
+* `vol <1|2> <value>` — Adjust live audio slot volume (e.g. `vol 1 1.2`)
+* `set` — Configure audio input slots
+* `ls` — List available PulseAudio/PipeWire sources & V4L2 cameras
+* `status` — Show combined live status
 * `q` / `qk` — Exit (`q` unloads virtual sink, `qk` preserves sink)
 
-##### 2. Video Capture & Delayed Monitor (`video_stream.py`)
-
-```bash
-python3 video_stream.py
-```
+Video Monitor Window Hotkeys:
 
 | Key | Action |
 | --- | --- |
@@ -118,10 +129,15 @@ python3 video_stream.py
 | `-` / `_` | Decrease playback delay (-0.5s) |
 | `B` | Toggle window borders |
 | `F` | Toggle fullscreen |
+| `C` | Toggle raw video recording |
 | `R` | Force camera reconnect |
-| `Q` / `Esc` | Stop capture and exit cleanly |
+| `Q` / `Esc` | Close video monitor window |
 
-##### 3. Video Encoding (`encode.py`)
+---
+
+#### Separate Video Encoding (`encode.py`)
+
+Video encoding remains a dedicated standalone CLI tool (also accessible from the GUI **Encode MP4** tab):
 
 ```bash
 python3 encode.py recordings/capture_YYYYMMDD_HHMMSS [--mode cfr|vfr] [--fps 60] [--crf 18] [--preset fast]
@@ -132,5 +148,5 @@ python3 encode.py recordings/capture_YYYYMMDD_HHMMSS [--mode cfr|vfr] [--fps 60]
 ### Running Tests
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v   # or `pyv -m unittest discover -s tests -v`
 ```

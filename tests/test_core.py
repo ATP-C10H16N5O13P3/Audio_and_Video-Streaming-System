@@ -157,5 +157,30 @@ class TestEncodeHelpers(unittest.TestCase):
             self.assertEqual(found, [valid])
 
 
+class TestVideoSessionRecording(unittest.TestCase):
+    def test_video_recording_off_by_default_and_toggleable(self) -> None:
+        import configparser
+        import video_stream
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = configparser.ConfigParser()
+            cfg.read_dict(video_stream.DEFAULT_VIDEO_CONFIG)
+            cfg.set("recording", "output_base_dir", tmp)
+
+            sess = video_stream.VideoCaptureSession(target_bus=0, target_dev=0, config=cfg)
+            self.assertFalse(sess.is_recording)
+            self.assertFalse(sess.stats.recording)
+
+            rec_dir = sess.start_recording()
+            self.assertTrue(sess.is_recording)
+            self.assertTrue(Path(rec_dir).is_dir())
+            self.assertTrue((Path(rec_dir) / "video.mjpeg").is_file())
+            self.assertTrue((Path(rec_dir) / "timestamps.txt").is_file())
+
+            stopped_dir = sess.stop_recording()
+            self.assertEqual(stopped_dir, rec_dir)
+            self.assertFalse(sess.is_recording)
+
+
 if __name__ == "__main__":
     unittest.main()
