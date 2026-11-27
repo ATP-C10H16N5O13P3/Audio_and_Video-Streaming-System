@@ -88,6 +88,9 @@ output_filename = output_synced.mp4
 | `[recording]` | `video_filename` | string | `video.mjpeg` | File destination for the uncompressed/raw MJPEG bitstream. |
 | `[recording]` | `timestamps_filename` | string | `timestamps.txt` | File storing monotonic kernel microsecond timestamps. |
 | `[display]` | `initial_delay_sec` | float | `0.0` | Initial monitor buffer delay upon startup (`0.0` = real-time feed). |
+| `[display]` | `stream_delay_sec` | float | `0.0` | Global stream delay (0–30s) added on top of both individual audio slot delays and video delay. |
+| `[display]` | `disconnect_image` | string | `""` | Path to image displayed automatically when the camera disconnects (e.g. Technical Difficulties). |
+| `[display]` | `standby_image` | string | `""` | Path to image displayed on demand via Show Picture (e.g. Starting Soon / BRB). |
 | `[display]` | `min_delay_sec`, `max_delay_sec` | float | `0.0, 10.0` | Lower and upper boundaries for playback delay. |
 | `[display]` | `delay_step_sec` | float | `0.5` | Offset added or subtracted via `+`/`=` or `-`/`_` hotkeys. |
 | `[display]` | `max_buffer_frames` | integer | `1000` | Maximum decoded BGR frames retained in RAM for delayed display. |

@@ -1,13 +1,15 @@
-"""Minimalistic PyQt5 Control Panel with Summary Dashboard, Audio Bridge, Video Monitor, Encoder, and Live Logs."""
+"""Minimalistic PyQt5 Control Panel with Summary Dashboard, Hideable Dual Preview, Stream Delay, Scene Pictures, Audio Bridge, Video Monitor, Encoder, and Live Logs."""
 
 from __future__ import annotations
 
 import logging
 import math
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import cv2
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 import audio_stream
@@ -17,6 +19,17 @@ from core.logging_setup import LogEntry, get_log_bus, get_logger
 from gui.styles import DARK_STYLESHEET
 
 logger = get_logger("gui")
+
+IMAGE_FILE_FILTER = "Images (*.png *.jpg *.jpeg *.bmp *.webp);;All Files (*)"
+
+
+def _bgr_to_pixmap(frame_bgr: Any, target_size: QtCore.QSize) -> QtGui.QPixmap:
+    frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+    h, w, ch = frame_rgb.shape
+    qimg = QtGui.QImage(frame_rgb.data, w, h, ch * w, QtGui.QImage.Format_RGB888).copy()
+    return QtGui.QPixmap.fromImage(qimg).scaled(
+        target_size, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation
+    )
 
 
 class _LogSignalBridge(QtCore.QObject):
@@ -77,12 +90,14 @@ class _AsyncAction(QtCore.QThread):
 class MainWindow(QtWidgets.QMainWindow):
     _video_stats_signal = QtCore.pyqtSignal(object)
     _video_stopped_signal = QtCore.pyqtSignal()
+    _live_preview_signal = QtCore.pyqtSignal(object)
+    _streamed_preview_signal = QtCore.pyqtSignal(object)
 
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("AV Stream Control")
-        self.resize(840, 700)
-        self.setMinimumSize(700, 580)
+        self.resize(880, 780)
+        self.setMinimumSize(720, 600)
         self.setStyleSheet(DARK_STYLESHEET)
 
         # Services
@@ -95,6 +110,15 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._audio_sources: List[Dict[str, str]] = []
         self._cameras: List[Dict[str, Any]] = []
+        self._preview_visible = True
+        self._standby_active = False
+        self._last_live_preview_ts = 0.0
+        self._last_streamed_preview_ts = 0.0
+
+        # Apply saved global stream delay to audio service on startup
+        init_stream_delay = self.video_config.getfloat("display", "stream_delay_sec", fallback=0.0)
+        if init_stream_delay > 0.0:
+            self.audio_service.set_stream_delay(init_stream_delay)
 
         # Log bus bridge
         self._log_bridge = _LogSignalBridge()
@@ -103,6 +127,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._video_stats_signal.connect(self._apply_video_stats)
         self._video_stopped_signal.connect(self._on_video_stopped)
+        self._live_preview_signal.connect(self._render_live_preview)
+        self._streamed_preview_signal.connect(self._render_streamed_preview)
 
         self._build_ui()
 
@@ -138,6 +164,11 @@ class MainWindow(QtWidgets.QMainWindow):
         header.addWidget(title)
         header.addStretch()
 
+        self.btn_toggle_preview = QtWidgets.QPushButton("Hide Preview")
+        self.btn_toggle_preview.setToolTip("Show or hide the compact Real-Time & Streamed preview windows")
+        self.btn_toggle_preview.clicked.connect(self._toggle_preview_panel)
+        header.addWidget(self.btn_toggle_preview)
+
         self.pill_audio = QtWidgets.QLabel("Audio: Idle")
         self.pill_audio.setObjectName("statusPill")
         self.pill_video = QtWidgets.QLabel("Video: Idle")
@@ -154,6 +185,10 @@ class MainWindow(QtWidgets.QMainWindow):
         header.addWidget(self.btn_stop_all)
         root.addLayout(header)
 
+        # --- Compact Dual Preview Panel (Hideable) ---
+        self.preview_container = self._build_preview_panel()
+        root.addWidget(self.preview_container)
+
         # --- Main Splitter: Controls (top) + Live Logs (bottom) ---
         splitter = QtWidgets.QSplitter(QtCore.Qt.Vertical)
         root.addWidget(splitter, 1)
@@ -169,19 +204,52 @@ class MainWindow(QtWidgets.QMainWindow):
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
 
+    def _build_preview_panel(self) -> QtWidgets.QWidget:
+        panel = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(panel)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(10)
+
+        # Real-Time (0-delay) preview
+        live_box = QtWidgets.QGroupBox("Real-Time (Live Camera)")
+        live_lay = QtWidgets.QVBoxLayout(live_box)
+        live_lay.setContentsMargins(6, 6, 6, 6)
+        self.lbl_preview_live = QtWidgets.QLabel("Camera Idle")
+        self.lbl_preview_live.setAlignment(QtCore.Qt.AlignCenter)
+        self.lbl_preview_live.setFixedHeight(150)
+        self.lbl_preview_live.setStyleSheet("background-color: #0b0d10; color: #6e7684; border-radius: 4px;")
+        live_lay.addWidget(self.lbl_preview_live)
+        row.addWidget(live_box, 1)
+
+        # Streamed (Delayed / Standby / Disconnect) preview
+        stream_box = QtWidgets.QGroupBox("Streamed Output (Delayed / Scene)")
+        stream_lay = QtWidgets.QVBoxLayout(stream_box)
+        stream_lay.setContentsMargins(6, 6, 6, 6)
+        self.lbl_preview_streamed = QtWidgets.QLabel("Output Idle")
+        self.lbl_preview_streamed.setAlignment(QtCore.Qt.AlignCenter)
+        self.lbl_preview_streamed.setFixedHeight(150)
+        self.lbl_preview_streamed.setStyleSheet("background-color: #0b0d10; color: #6e7684; border-radius: 4px;")
+        stream_lay.addWidget(self.lbl_preview_streamed)
+        row.addWidget(stream_box, 1)
+
+        return panel
+
     def _build_summary_tab(self) -> QtWidgets.QWidget:
         tab = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(tab)
-        layout.setSpacing(10)
+        layout.setSpacing(8)
 
         # Master Action Row
         master_box = QtWidgets.QGroupBox("Master Controls")
-        m_row = QtWidgets.QHBoxLayout(master_box)
+        m_vbox = QtWidgets.QVBoxLayout(master_box)
+        m_vbox.setSpacing(8)
+
+        m_row = QtWidgets.QHBoxLayout()
         m_row.setSpacing(8)
 
         self.btn_sum_record_both = QtWidgets.QPushButton("Record Audio + Video")
         self.btn_sum_record_both.setObjectName("dangerBtn")
-        self.btn_sum_record_both.setMinimumHeight(34)
+        self.btn_sum_record_both.setMinimumHeight(32)
         self.btn_sum_record_both.setToolTip(
             "Automatically starts Audio Bridge & Video Monitor if idle, then records both audio and raw video."
         )
@@ -190,29 +258,69 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.btn_sum_stream_both = QtWidgets.QPushButton("Start Audio + Video")
         self.btn_sum_stream_both.setObjectName("primaryBtn")
-        self.btn_sum_stream_both.setMinimumHeight(34)
+        self.btn_sum_stream_both.setMinimumHeight(32)
         self.btn_sum_stream_both.setToolTip("Start/Stop live Audio Bridge and Video Monitor preview (does not auto-record)")
         self.btn_sum_stream_both.clicked.connect(self._toggle_stream_both)
         m_row.addWidget(self.btn_sum_stream_both, 2)
 
+        self.btn_sum_standby = QtWidgets.QPushButton("Show Picture")
+        self.btn_sum_standby.setMinimumHeight(32)
+        self.btn_sum_standby.setToolTip("Display your Standby Picture (works even before starting the camera stream!)")
+        self.btn_sum_standby.clicked.connect(self._toggle_standby_picture)
+        m_row.addWidget(self.btn_sum_standby, 1)
+
         btn_sum_mic = QtWidgets.QPushButton("Restart Mic")
-        btn_sum_mic.setMinimumHeight(34)
+        btn_sum_mic.setMinimumHeight(32)
         btn_sum_mic.setToolTip("Soft-reconnect Slot 1 Microphone")
         btn_sum_mic.clicked.connect(lambda: self._restart_single_input(0))
         m_row.addWidget(btn_sum_mic, 1)
 
         btn_sum_hard = QtWidgets.QPushButton("Hard Reset Audio")
         btn_sum_hard.setObjectName("warnBtn")
-        btn_sum_hard.setMinimumHeight(34)
+        btn_sum_hard.setMinimumHeight(32)
         btn_sum_hard.setToolTip("Full PortAudio + PulseAudio sink reset (after USB mic replug)")
         btn_sum_hard.clicked.connect(self._hard_reset_audio)
         m_row.addWidget(btn_sum_hard, 1)
 
         self.btn_sum_cam_reconn = QtWidgets.QPushButton("Reconnect Cam")
-        self.btn_sum_cam_reconn.setMinimumHeight(34)
+        self.btn_sum_cam_reconn.setMinimumHeight(32)
         self.btn_sum_cam_reconn.setEnabled(False)
         self.btn_sum_cam_reconn.clicked.connect(self._reconnect_camera)
         m_row.addWidget(self.btn_sum_cam_reconn, 1)
+        m_vbox.addLayout(m_row)
+
+        # Global Stream Delay Row (applied ON TOP of both audio & video delays!)
+        sd_row = QtWidgets.QHBoxLayout()
+        sd_lbl = QtWidgets.QLabel("Stream Delay (Audio + Video):")
+        sd_lbl.setStyleSheet("font-weight: 500; color: #cfd4dc;")
+        sd_row.addWidget(sd_lbl)
+
+        self.spin_stream_delay = QtWidgets.QDoubleSpinBox()
+        self.spin_stream_delay.setRange(0.0, 30.0)
+        self.spin_stream_delay.setSingleStep(0.5)
+        self.spin_stream_delay.setSuffix(" s")
+        self.spin_stream_delay.setValue(self.video_config.getfloat("display", "stream_delay_sec", fallback=0.0))
+        self.spin_stream_delay.setToolTip("Extra delay added on top of BOTH audio slot delays and video monitor delay")
+        self.spin_stream_delay.valueChanged.connect(self._on_stream_delay_changed)
+        sd_row.addWidget(self.spin_stream_delay)
+
+        btn_sd_m = QtWidgets.QPushButton("-1s")
+        btn_sd_m.setFixedWidth(44)
+        btn_sd_m.clicked.connect(lambda: self.spin_stream_delay.setValue(self.spin_stream_delay.value() - 1.0))
+        btn_sd_p = QtWidgets.QPushButton("+1s")
+        btn_sd_p.setFixedWidth(44)
+        btn_sd_p.clicked.connect(lambda: self.spin_stream_delay.setValue(self.spin_stream_delay.value() + 1.0))
+        btn_sd_z = QtWidgets.QPushButton("0s")
+        btn_sd_z.setFixedWidth(40)
+        btn_sd_z.clicked.connect(lambda: self.spin_stream_delay.setValue(0.0))
+        sd_row.addWidget(btn_sd_m)
+        sd_row.addWidget(btn_sd_p)
+        sd_row.addWidget(btn_sd_z)
+
+        self.lbl_stream_delay_info = QtWidgets.QLabel("Added on top of individual audio & video delays")
+        self.lbl_stream_delay_info.setObjectName("mutedLabel")
+        sd_row.addWidget(self.lbl_stream_delay_info, 1)
+        m_vbox.addLayout(sd_row)
 
         layout.addWidget(master_box)
 
@@ -223,7 +331,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # --- Audio Summary Card ---
         audio_card = QtWidgets.QGroupBox("Audio Bridge")
         ac = QtWidgets.QGridLayout(audio_card)
-        ac.setVerticalSpacing(6)
+        ac.setVerticalSpacing(5)
 
         self.lbl_sum_audio_state = QtWidgets.QLabel("Idle")
         self.lbl_sum_audio_state.setStyleSheet("font-weight: 600;")
@@ -260,7 +368,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # --- Video Summary Card ---
         video_card = QtWidgets.QGroupBox("Video Monitor")
         vc = QtWidgets.QGridLayout(video_card)
-        vc.setVerticalSpacing(6)
+        vc.setVerticalSpacing(5)
 
         self.lbl_sum_video_state = QtWidgets.QLabel("Idle")
         self.lbl_sum_video_state.setStyleSheet("font-weight: 600;")
@@ -277,15 +385,15 @@ class MainWindow(QtWidgets.QMainWindow):
         delay_bar = QtWidgets.QHBoxLayout()
         self.lbl_sum_delay = QtWidgets.QLabel("Delay: 0.0s")
         self.lbl_sum_delay.setObjectName("mutedLabel")
-        btn_sd_minus = QtWidgets.QPushButton("-0.5s")
-        btn_sd_minus.setFixedWidth(54)
-        btn_sd_minus.clicked.connect(lambda: self.spin_video_delay.setValue(self.spin_video_delay.value() - 0.5))
-        btn_sd_plus = QtWidgets.QPushButton("+0.5s")
-        btn_sd_plus.setFixedWidth(54)
-        btn_sd_plus.clicked.connect(lambda: self.spin_video_delay.setValue(self.spin_video_delay.value() + 0.5))
+        btn_vd_minus = QtWidgets.QPushButton("-0.5s")
+        btn_vd_minus.setFixedWidth(54)
+        btn_vd_minus.clicked.connect(lambda: self.spin_video_delay.setValue(self.spin_video_delay.value() - 0.5))
+        btn_vd_plus = QtWidgets.QPushButton("+0.5s")
+        btn_vd_plus.setFixedWidth(54)
+        btn_vd_plus.clicked.connect(lambda: self.spin_video_delay.setValue(self.spin_video_delay.value() + 0.5))
         delay_bar.addWidget(self.lbl_sum_delay, 1)
-        delay_bar.addWidget(btn_sd_minus)
-        delay_bar.addWidget(btn_sd_plus)
+        delay_bar.addWidget(btn_vd_minus)
+        delay_bar.addWidget(btn_vd_plus)
         vc.addLayout(delay_bar, 2, 0, 1, 3)
 
         self.lbl_sum_video_rec = QtWidgets.QLabel("Recording: Off (Preview Only)")
@@ -437,7 +545,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _build_video_tab(self) -> QtWidgets.QWidget:
         tab = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(tab)
-        layout.setSpacing(10)
+        layout.setSpacing(8)
 
         # Camera selection row
         cam_row = QtWidgets.QHBoxLayout()
@@ -475,7 +583,7 @@ class MainWindow(QtWidgets.QMainWindow):
         ctrl_box = QtWidgets.QGroupBox("Monitor Controls")
         cg = QtWidgets.QHBoxLayout(ctrl_box)
 
-        cg.addWidget(QtWidgets.QLabel("Delay:"))
+        cg.addWidget(QtWidgets.QLabel("Video Delay:"))
         self.spin_video_delay = QtWidgets.QDoubleSpinBox()
         self.spin_video_delay.setRange(
             self.video_config.getfloat("display", "min_delay_sec", fallback=0.0),
@@ -506,6 +614,45 @@ class MainWindow(QtWidgets.QMainWindow):
         cg.addWidget(self.btn_video_fullscreen)
         cg.addStretch()
         layout.addWidget(ctrl_box)
+
+        # Scene Pictures (Disconnect / Technical Difficulties + Manual Standby)
+        pic_box = QtWidgets.QGroupBox("Scene Pictures (Disconnect & Standby)")
+        pg = QtWidgets.QGridLayout(pic_box)
+        pg.setVerticalSpacing(6)
+
+        self.edit_disconnect_img = QtWidgets.QLineEdit(
+            self.video_config.get("display", "disconnect_image", fallback="").strip()
+        )
+        self.edit_disconnect_img.setPlaceholderText("Picture shown automatically when camera disconnects (e.g. Technical Difficulties)")
+        self.edit_disconnect_img.editingFinished.connect(self._apply_disconnect_image_from_edit)
+
+        btn_disc_browse = QtWidgets.QPushButton("Browse...")
+        btn_disc_browse.clicked.connect(self._browse_disconnect_image)
+        btn_disc_clear = QtWidgets.QPushButton("Clear")
+        btn_disc_clear.clicked.connect(lambda: self._set_disconnect_image(""))
+
+        pg.addWidget(QtWidgets.QLabel("On Disconnect:"), 0, 0)
+        pg.addWidget(self.edit_disconnect_img, 0, 1)
+        pg.addWidget(btn_disc_browse, 0, 2)
+        pg.addWidget(btn_disc_clear, 0, 3)
+
+        self.edit_standby_img = QtWidgets.QLineEdit(
+            self.video_config.get("display", "standby_image", fallback="").strip()
+        )
+        self.edit_standby_img.setPlaceholderText("Picture shown manually on demand (e.g. Starting Soon / BRB)")
+        self.edit_standby_img.editingFinished.connect(self._apply_standby_image_from_edit)
+
+        btn_stby_browse = QtWidgets.QPushButton("Browse...")
+        btn_stby_browse.clicked.connect(self._browse_standby_image)
+        self.btn_video_standby = QtWidgets.QPushButton("Show Picture")
+        self.btn_video_standby.clicked.connect(self._toggle_standby_picture)
+
+        pg.addWidget(QtWidgets.QLabel("Standby Picture:"), 1, 0)
+        pg.addWidget(self.edit_standby_img, 1, 1)
+        pg.addWidget(btn_stby_browse, 1, 2)
+        pg.addWidget(self.btn_video_standby, 1, 3)
+
+        layout.addWidget(pic_box)
 
         # Telemetry label
         self.lbl_video_stats = QtWidgets.QLabel("Status: Idle")
@@ -645,6 +792,160 @@ class MainWindow(QtWidgets.QMainWindow):
         worker.start()
 
     # ==================================================================
+    # Dual Preview Panel & Stream Delay
+    # ==================================================================
+    def _toggle_preview_panel(self) -> None:
+        self._preview_visible = not self._preview_visible
+        self.preview_container.setVisible(self._preview_visible)
+        self.btn_toggle_preview.setText("Hide Preview" if self._preview_visible else "Show Preview")
+        if self.video_session is not None:
+            self.video_session.set_live_preview_enabled(self._preview_visible)
+
+    def _on_live_frame_from_worker(self, frame_bgr: Any, _w: int, _h: int) -> None:
+        if not self._preview_visible:
+            return
+        now = time.monotonic()
+        if (now - self._last_live_preview_ts) >= 0.05:
+            self._last_live_preview_ts = now
+            self._live_preview_signal.emit(frame_bgr)
+
+    def _on_streamed_frame_from_worker(self, frame_bgr: Any, w: int, h: int) -> None:
+        # Always forward full-rate frames to the dedicated VideoWindow
+        if self.video_window is not None:
+            self.video_window.push_frame(frame_bgr, w, h)
+        if not self._preview_visible:
+            return
+        now = time.monotonic()
+        if (now - self._last_streamed_preview_ts) >= 0.05:
+            self._last_streamed_preview_ts = now
+            self._streamed_preview_signal.emit(frame_bgr)
+
+    @QtCore.pyqtSlot(object)
+    def _render_live_preview(self, frame_bgr: Any) -> None:
+        if self._preview_visible and frame_bgr is not None:
+            self.lbl_preview_live.setPixmap(_bgr_to_pixmap(frame_bgr, self.lbl_preview_live.size()))
+
+    @QtCore.pyqtSlot(object)
+    def _render_streamed_preview(self, frame_bgr: Any) -> None:
+        if self._preview_visible and frame_bgr is not None:
+            self.lbl_preview_streamed.setPixmap(_bgr_to_pixmap(frame_bgr, self.lbl_preview_streamed.size()))
+
+    def _on_stream_delay_changed(self, value: float) -> None:
+        self.audio_service.set_stream_delay(value)
+        if self.video_session is not None:
+            self.video_session.set_stream_delay(value)
+        self.video_config.set("display", "stream_delay_sec", f"{value:.1f}")
+        try:
+            video_stream.save_video_config(self.video_config)
+        except Exception as exc:
+            logger.debug("Could not persist stream_delay_sec: %s", exc)
+
+    # ==================================================================
+    # Disconnect & Standby Picture Controls
+    # ==================================================================
+    def _set_disconnect_image(self, path: str) -> None:
+        clean = path.strip()
+        self.edit_disconnect_img.setText(clean)
+        self.video_config.set("display", "disconnect_image", clean)
+        try:
+            video_stream.save_video_config(self.video_config)
+        except Exception as exc:
+            logger.warning("Could not save disconnect_image: %s", exc)
+        if self.video_session is not None:
+            self.video_session.set_disconnect_image(clean)
+
+    def _apply_disconnect_image_from_edit(self) -> None:
+        self._set_disconnect_image(self.edit_disconnect_img.text())
+
+    def _browse_disconnect_image(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Select Disconnect Picture", "", IMAGE_FILE_FILTER)
+        if path:
+            self._set_disconnect_image(path)
+
+    def _set_standby_image(self, path: str) -> None:
+        clean = path.strip()
+        self.edit_standby_img.setText(clean)
+        self.video_config.set("display", "standby_image", clean)
+        try:
+            video_stream.save_video_config(self.video_config)
+        except Exception as exc:
+            logger.warning("Could not save standby_image: %s", exc)
+        if self.video_session is not None:
+            self.video_session.set_standby_image(clean)
+        if self._standby_active:
+            self._push_standby_to_output()
+
+    def _apply_standby_image_from_edit(self) -> None:
+        self._set_standby_image(self.edit_standby_img.text())
+
+    def _browse_standby_image(self) -> None:
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Select Standby Picture", "", IMAGE_FILE_FILTER)
+        if path:
+            self._set_standby_image(path)
+
+    def _ensure_video_window(self) -> Any:
+        if self.video_window is None:
+            self.video_window = video_stream.create_video_window(
+                self.video_config,
+                session=self.video_session,
+                on_close=self._on_video_window_closed,
+            )
+            self.video_window.show()
+            if self.video_config.getboolean("display", "start_fullscreen", fallback=False):
+                self.video_window.showFullScreen()
+            self.btn_video_borders.setEnabled(True)
+            self.btn_video_fullscreen.setEnabled(True)
+        return self.video_window
+
+    def _push_standby_to_output(self) -> None:
+        frame = video_stream.load_image_bgr(self.edit_standby_img.text().strip())
+        if frame is None:
+            frame = video_stream.make_placeholder_frame("Stream Standby", "Starting soon...")
+        if frame is not None:
+            h, w = frame.shape[:2]
+            win = self._ensure_video_window()
+            win.push_frame(frame, w, h)
+            if self._preview_visible:
+                self._render_streamed_preview(frame)
+
+    def _toggle_standby_picture(self) -> None:
+        self._standby_active = not self._standby_active
+        if self.video_session is not None:
+            self.video_session.set_show_standby(self._standby_active)
+
+        if self._standby_active:
+            logger.info("Standby picture enabled on streamed output.")
+            self._push_standby_to_output()
+        else:
+            logger.info("Standby picture disabled; returning to live/idle.")
+            if not self._is_video_running():
+                # Close standby-only window if camera isn't running
+                win = self.video_window
+                self.video_window = None
+                if win is not None:
+                    win._on_close = None
+                    win.close()
+                self.btn_video_borders.setEnabled(False)
+                self.btn_video_fullscreen.setEnabled(False)
+                self.lbl_preview_streamed.clear()
+                self.lbl_preview_streamed.setText("Output Idle")
+
+        self._update_standby_buttons()
+
+    def _update_standby_buttons(self) -> None:
+        text = "Back to Live" if self._standby_active else "Show Picture"
+        style_name = "warnBtn" if self._standby_active else ""
+        for btn in (self.btn_sum_standby, self.btn_video_standby):
+            btn.setText(text)
+            btn.setObjectName(style_name)
+            btn.style().polish(btn)
+
+    def _on_video_window_closed(self) -> None:
+        self._standby_active = False
+        self._update_standby_buttons()
+        self._stop_video()
+
+    # ==================================================================
     # Master / Summary Coordinated Actions
     # ==================================================================
     def _is_video_running(self) -> bool:
@@ -665,11 +966,6 @@ class MainWindow(QtWidgets.QMainWindow):
             self._start_video(start_recording=False)
 
     def _toggle_record_both(self) -> None:
-        """
-        Master Record button:
-        - If either audio or video is recording: stops both recordings (keeping live preview/bridge running).
-        - If neither is recording: automatically starts Audio Bridge & Video Monitor if idle, and starts BOTH recordings!
-        """
         if self.audio_service.recorder.active or self._is_video_recording():
             logger.info("Stopping synchronized Audio + Video recording...")
             if self.audio_service.recorder.active:
@@ -682,13 +978,11 @@ class MainWindow(QtWidgets.QMainWindow):
         logger.info("Master Record triggered: starting Audio + Video streams and recording both...")
         fmt = self.combo_rec_fmt.currentText()
 
-        # 1. Start Video (with recording enabled immediately if starting fresh, or toggle on if already viewing)
         if self._is_video_running() and self.video_session is not None:
             self.video_session.start_recording()
         else:
             self._start_video(start_recording=True)
 
-        # 2. Start Audio Bridge (if idle) then start audio recording
         def _ensure_audio_and_record() -> None:
             if not self.audio_service.is_running:
                 self.audio_service.start(auto_skip_invalid=True)
@@ -703,7 +997,7 @@ class MainWindow(QtWidgets.QMainWindow):
             logger.warning("No raw capture folders found in recordings/ to encode.")
             return
         self.combo_capture_dir.setCurrentIndex(0)
-        self.tabs.setCurrentIndex(3)  # Switch to Encode MP4 tab
+        self.tabs.setCurrentIndex(3)
         self._start_encode()
 
     # ==================================================================
@@ -838,31 +1132,32 @@ class MainWindow(QtWidgets.QMainWindow):
         self.video_config.set("camera", "bus", str(cam["bus"]))
         self.video_config.set("camera", "device", str(cam["dev"]))
         self.video_config.set("display", "initial_delay_sec", f"{self.spin_video_delay.value():.1f}")
+        self.video_config.set("display", "stream_delay_sec", f"{self.spin_stream_delay.value():.1f}")
         try:
             video_stream.save_video_config(self.video_config)
         except Exception as exc:
             logger.warning("Could not save video config: %s", exc)
 
-        self.video_window = video_stream.create_video_window(
-            self.video_config,
-            session=None,
-            on_close=self._stop_video,
-        )
+        # Reuse existing VideoWindow if already open for Standby Picture!
+        win = self._ensure_video_window()
+
         self.video_session = video_stream.VideoCaptureSession(
             target_bus=cam["bus"],
             target_dev=cam["dev"],
             config=self.video_config,
             record=start_recording,
-            on_frame=self.video_window.push_frame,
+            on_frame=self._on_streamed_frame_from_worker,
+            on_live_frame=self._on_live_frame_from_worker,
             on_stats=lambda st: self._video_stats_signal.emit(st),
             on_stopped=lambda: self._video_stopped_signal.emit(),
+            disconnect_image_path=self.edit_disconnect_img.text().strip(),
+            standby_image_path=self.edit_standby_img.text().strip(),
         )
         self.video_session.set_delay(self.spin_video_delay.value())
-        self.video_window.session = self.video_session
-
-        self.video_window.show()
-        if self.video_config.getboolean("display", "start_fullscreen", fallback=False):
-            self.video_window.showFullScreen()
+        self.video_session.set_stream_delay(self.spin_stream_delay.value())
+        self.video_session.set_live_preview_enabled(self._preview_visible)
+        self.video_session.set_show_standby(self._standby_active)
+        win.session = self.video_session
 
         try:
             self.video_session.start()
@@ -876,8 +1171,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_video_toggle.style().polish(self.btn_video_toggle)
         self.btn_video_reconnect.setEnabled(True)
         self.btn_sum_cam_reconn.setEnabled(True)
-        self.btn_video_borders.setEnabled(True)
-        self.btn_video_fullscreen.setEnabled(True)
         return True
 
     def _toggle_video_recording(self) -> None:
@@ -895,11 +1188,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.video_session = None
         if session is not None:
             session.stop()
-        win = self.video_window
-        self.video_window = None
-        if win is not None:
-            win._on_close = None
-            win.close()
+
+        if not self._standby_active:
+            win = self.video_window
+            self.video_window = None
+            if win is not None:
+                win._on_close = None
+                win.close()
+            self.btn_video_borders.setEnabled(False)
+            self.btn_video_fullscreen.setEnabled(False)
+            self.lbl_preview_streamed.clear()
+            self.lbl_preview_streamed.setText("Output Idle")
+        else:
+            if self.video_window is not None:
+                self.video_window.session = None
+            self._push_standby_to_output()
+
+        self.lbl_preview_live.clear()
+        self.lbl_preview_live.setText("Camera Idle")
         self._on_video_stopped()
         self._refresh_capture_dirs()
 
@@ -909,8 +1215,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.btn_video_toggle.style().polish(self.btn_video_toggle)
         self.btn_video_reconnect.setEnabled(False)
         self.btn_sum_cam_reconn.setEnabled(False)
-        self.btn_video_borders.setEnabled(False)
-        self.btn_video_fullscreen.setEnabled(False)
         self.lbl_video_stats.setText("Status: Idle")
 
     def _reconnect_camera(self) -> None:
@@ -923,15 +1227,20 @@ class MainWindow(QtWidgets.QMainWindow):
 
     @QtCore.pyqtSlot(object)
     def _apply_video_stats(self, st: video_stream.VideoStats) -> None:
-        state = "Connected" if st.connected else "Reconnecting..."
+        if st.showing_standby:
+            state = "Standby Picture"
+        elif st.connected:
+            state = "Connected"
+        else:
+            state = "Disconnected (Fallback Pic)"
         rec_info = (
             f" | REC: {st.file_size_mb:.1f} MB ({st.recorded_frames} frames)"
             if st.recording
             else " | Preview only"
         )
         self.lbl_video_stats.setText(
-            f"{state} ({st.width}x{st.height}) | Tgt: {st.target_delay_sec:.1f}s | "
-            f"Real: {st.actual_delay_sec:.2f}s{rec_info}"
+            f"{state} ({st.width}x{st.height}) | Total Delay: {st.effective_delay_sec:.1f}s "
+            f"(vid {st.target_delay_sec:.1f}s + stream {st.stream_delay_sec:.1f}s | real {st.actual_delay_sec:.2f}s){rec_info}"
         )
 
     # ==================================================================
@@ -1022,6 +1331,13 @@ class MainWindow(QtWidgets.QMainWindow):
         video_running = self._is_video_running()
         video_rec = self._is_video_recording()
         any_rec = audio_rec or video_rec
+        stream_d = self.spin_stream_delay.value()
+        vid_d = self.spin_video_delay.value()
+
+        # Stream delay info readout
+        self.lbl_stream_delay_info.setText(
+            f"Effective: Audio +{stream_d:.1f}s (+slot) | Video {vid_d + stream_d:.1f}s ({vid_d:.1f}s + {stream_d:.1f}s)"
+        )
 
         # Audio toggle buttons & pill
         if audio_running:
@@ -1059,7 +1375,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.lbl_sum_audio_rec.setText("Recording: Off")
             self.lbl_sum_audio_rec.setStyleSheet("color: #8f96a3; font-size: 12px;")
 
-        # Per-slot status & VU meters (both Audio tab & Summary tab)
+        # Per-slot status & VU meters
         sum_slot_labels = (self.lbl_sum_slot1, self.lbl_sum_slot2)
         sum_slot_vus = (self.vu_sum_slot1, self.vu_sum_slot2)
         for idx, slot in enumerate(st["slots"]):
@@ -1093,7 +1409,14 @@ class MainWindow(QtWidgets.QMainWindow):
             vst = self.video_session.stats
             self.btn_sum_video_toggle.setText("Stop")
             self.btn_video_rec.setText("Stop Video Recording" if video_rec else "Start Video Recording")
-            if vst.connected:
+            if self._standby_active:
+                self.pill_video.setText("Video: Picture")
+                self.pill_video.setStyleSheet(
+                    "background-color: #3a2a10; border: 1px solid #f59e0b; border-radius: 10px; padding: 3px 10px; color: #fcd34d;"
+                )
+                self.lbl_sum_video_state.setText("Standby Picture")
+                self.lbl_sum_video_state.setStyleSheet("color: #fcd34d; font-weight: 600;")
+            elif vst.connected:
                 self.pill_video.setText("Video: Live")
                 self.pill_video.setStyleSheet(
                     "background-color: #143322; border: 1px solid #22c55e; border-radius: 10px; padding: 3px 10px; color: #86efac;"
@@ -1101,16 +1424,18 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.lbl_sum_video_state.setText(f"Live ({vst.width}x{vst.height})")
                 self.lbl_sum_video_state.setStyleSheet("color: #4ade80; font-weight: 600;")
             else:
-                self.pill_video.setText("Video: Waiting")
+                self.pill_video.setText("Video: Disconn")
                 self.pill_video.setStyleSheet(
                     "background-color: #3a2a10; border: 1px solid #f59e0b; border-radius: 10px; padding: 3px 10px; color: #fcd34d;"
                 )
-                self.lbl_sum_video_state.setText("Reconnecting...")
+                self.lbl_sum_video_state.setText("Disconnected (Fallback)")
                 self.lbl_sum_video_state.setStyleSheet("color: #fcd34d; font-weight: 600;")
 
             cam_name = vst.camera_name or (self.combo_camera.currentText().split("  (")[0] if self.combo_camera.count() else "-")
             self.lbl_sum_cam_info.setText(f"Camera: {cam_name}")
-            self.lbl_sum_delay.setText(f"Delay: {vst.target_delay_sec:.1f}s (real {vst.actual_delay_sec:.2f}s)")
+            self.lbl_sum_delay.setText(
+                f"Total: {vst.effective_delay_sec:.1f}s (vid {vst.target_delay_sec:.1f}s + str {vst.stream_delay_sec:.1f}s)"
+            )
             if video_rec:
                 self.lbl_sum_video_rec.setText(f"Recording: {vst.file_size_mb:.1f} MB ({vst.recorded_frames} frames)")
                 self.lbl_sum_video_rec.setStyleSheet("color: #fca5a5; font-size: 12px;")
@@ -1120,13 +1445,21 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self.btn_sum_video_toggle.setText("Start")
             self.btn_video_rec.setText("Start Video Recording")
-            self.pill_video.setText("Video: Idle")
-            self.pill_video.setStyleSheet("")
-            self.lbl_sum_video_state.setText("Idle")
-            self.lbl_sum_video_state.setStyleSheet("color: #9ba3b0; font-weight: 600;")
+            if self._standby_active:
+                self.pill_video.setText("Video: Picture")
+                self.pill_video.setStyleSheet(
+                    "background-color: #3a2a10; border: 1px solid #f59e0b; border-radius: 10px; padding: 3px 10px; color: #fcd34d;"
+                )
+                self.lbl_sum_video_state.setText("Standby Picture")
+                self.lbl_sum_video_state.setStyleSheet("color: #fcd34d; font-weight: 600;")
+            else:
+                self.pill_video.setText("Video: Idle")
+                self.pill_video.setStyleSheet("")
+                self.lbl_sum_video_state.setText("Idle")
+                self.lbl_sum_video_state.setStyleSheet("color: #9ba3b0; font-weight: 600;")
             cam_text = self.combo_camera.currentText().split("  (")[0] if self.combo_camera.count() else "None"
             self.lbl_sum_cam_info.setText(f"Camera: {cam_text}")
-            self.lbl_sum_delay.setText(f"Delay: {self.spin_video_delay.value():.1f}s")
+            self.lbl_sum_delay.setText(f"Total: {vid_d + stream_d:.1f}s (vid {vid_d:.1f}s + str {stream_d:.1f}s)")
             self.lbl_sum_video_rec.setText("Recording: Off (Preview Only)")
             self.lbl_sum_video_rec.setStyleSheet("color: #8f96a3; font-size: 12px;")
 
@@ -1231,6 +1564,8 @@ class MainWindow(QtWidgets.QMainWindow):
     # ==================================================================
     def _stop_all(self) -> None:
         logger.info("Stopping all active subsystems...")
+        self._standby_active = False
+        self._update_standby_buttons()
         if self.encode_worker is not None:
             self.encode_worker.cancel()
         self._stop_video()
@@ -1240,6 +1575,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         self._ui_timer.stop()
         get_log_bus().unsubscribe(self._on_log_from_any_thread)
+        self._standby_active = False
         if self.encode_worker is not None:
             self.encode_worker.cancel()
             self.encode_worker.wait(2000)

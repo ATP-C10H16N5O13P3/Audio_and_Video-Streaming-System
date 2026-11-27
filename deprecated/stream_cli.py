@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """
-Combined Audio + Video Streaming CLI (`stream_cli.py`).
-- Manages both the PulseAudio/PipeWire Audio Bridge and V4L2 Delayed Video Monitor from one terminal.
-- Video preview does NOT auto-record; `rec` starts/stops BOTH audio + video recording automatically.
+[DEPRECATED] Combined Audio + Video Streaming CLI (`deprecated/stream_cli.py`).
+Superseded by the PyQt5 GUI (`app.py`), kept in `deprecated/` for legacy terminal workflows.
+- Manages both PulseAudio/PipeWire Audio Bridge and V4L2 Delayed Video Monitor from one terminal.
+- Supports setting a camera disconnect picture (`--disconnect-image` / `disconnect-img <path|clear>`).
 - Encoding remains separate via `encode.py`.
 """
 
@@ -13,7 +14,13 @@ import os
 import signal
 import sys
 import threading
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+# Ensure repository root is importable when invoked from deprecated/
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from core.config_manager import load_or_create_ini
 from core.logging_setup import configure_logging, get_logger
@@ -44,7 +51,7 @@ def _select_camera_from_config(video_stream_mod: Any, vcfg: Any) -> Optional[Dic
 
 
 def print_help() -> None:
-    print("\nCombined Audio + Video CLI Commands:")
+    print("\nCombined Audio + Video CLI Commands (deprecated — prefer `app.py`):")
     print("  start                         : Start both Audio Bridge & Video Monitor (preview only)")
     print("  stop                          : Stop both Audio Bridge & Video Monitor")
     print("  audio start | stop            : Control Audio Bridge individually")
@@ -52,6 +59,7 @@ def print_help() -> None:
     print("  rec [all|audio|video] [fmt]   : Toggle recording (default 'rec' starts/stops BOTH A+V)")
     print("  restart [1|2|all|hard]        : Restart microphone/input slot (default: 1)")
     print("  cam [select|reconnect]        : Select V4L2 camera or force camera reconnect")
+    print("  disconnect-img <path|clear>   : Set or clear picture shown when camera disconnects")
     print("  delay <seconds>               : Set live video monitor delay (e.g. delay 1.5)")
     print("  vol <1|2> <value>             : Set live audio slot volume (e.g. vol 1 1.2)")
     print("  set                           : Interactive audio input slot setup")
@@ -63,12 +71,17 @@ def print_help() -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Combined Audio Bridge + V4L2 Delayed Video Monitor CLI (encoding is separate via encode.py)"
+        description="[Deprecated] Combined Audio Bridge + V4L2 Delayed Video Monitor CLI (encoding is separate via encode.py)"
     )
     parser.add_argument("--no-audio", action="store_true", help="Do not auto-start Audio Bridge on launch")
     parser.add_argument("--no-video", action="store_true", help="Do not auto-start Video Monitor on launch")
     parser.add_argument("--audio-only", action="store_true", help="Run headless audio-only mode without initializing Qt")
     parser.add_argument("--record", action="store_true", help="Immediately start recording both audio and video on launch")
+    parser.add_argument(
+        "--disconnect-image",
+        default=None,
+        help="Path to image displayed when camera disconnects (e.g. technical_difficulties.png)",
+    )
     args = parser.parse_args()
 
     configure_logging()
@@ -100,10 +113,15 @@ def main() -> int:
     audio_service = audio_stream.AudioBridgeService()
     video_config = video_stream.load_or_create_config()
 
+    if args.disconnect_image is not None:
+        video_config.set("display", "disconnect_image", args.disconnect_image.strip())
+        video_stream.save_video_config(video_config)
+
     state: Dict[str, Any] = {
         "video_session": None,
         "video_window": None,
         "selected_cam": _select_camera_from_config(video_stream, video_config),
+        "disconnect_image": video_config.get("display", "disconnect_image", fallback="").strip(),
         "unload_on_exit": True,
         "stop_event": threading.Event(),
     }
@@ -135,6 +153,7 @@ def main() -> int:
             config=video_config,
             record=start_recording,
             on_frame=win.push_frame,
+            disconnect_image_path=state["disconnect_image"],
         )
         win.session = sess
         state["video_window"] = win
@@ -162,7 +181,6 @@ def main() -> int:
         if qt_app is not None:
             qt_app.quit()
 
-    # Qt thread-safe dispatcher for CLI commands
     dispatcher = None
     if use_qt and QtCore is not None:
 
@@ -215,7 +233,6 @@ def main() -> int:
                 start_video(start_recording=True)
             return
 
-        # Default 'all': toggle BOTH audio + video recording
         if a_rec or v_rec:
             if a_rec:
                 audio_service.recorder.stop()
@@ -237,16 +254,17 @@ def main() -> int:
                 f"| Vol={s['volume']:.2f}x | Delay={s['delay_ms']:.0f}ms | RMS={s['rms']:.4f}"
             )
         sess = state["video_session"]
+        disc_img = state["disconnect_image"] or "(default placeholder)"
         if sess is not None and sess.is_running:
             vst = sess.stats
             print(
                 f"[Video] Running=True | Connected={vst.connected} | {vst.width}x{vst.height} "
-                f"| Delay={vst.target_delay_sec:.1f}s (real {vst.actual_delay_sec:.2f}s) "
-                f"| Recording={vst.recording} ({vst.file_size_mb:.1f}MB)"
+                f"| Delay={vst.effective_delay_sec:.1f}s (real {vst.actual_delay_sec:.2f}s) "
+                f"| Recording={vst.recording} ({vst.file_size_mb:.1f}MB) | DisconnectImg={disc_img}"
             )
         else:
             cam_name = state["selected_cam"]["name"] if state["selected_cam"] else "None"
-            print(f"[Video] Running=False | Selected Camera={cam_name}")
+            print(f"[Video] Running=False | Selected Camera={cam_name} | DisconnectImg={disc_img}")
 
     def list_all_devices() -> None:
         audio_stream.print_pulse_sources_table(audio_service.list_sources())
@@ -348,6 +366,19 @@ def main() -> int:
                         audio_service.restart_input(int(target) - 1)
                     else:
                         print("Usage: restart [1|2|all|hard]")
+                elif act == "disconnect-img":
+                    raw_arg = cmd[len(parts[0]) :].strip()
+                    if not raw_arg:
+                        print(f"Current disconnect picture: {state['disconnect_image'] or '(default placeholder)'}")
+                    else:
+                        new_path = "" if raw_arg.lower() in ("clear", "none") else raw_arg
+                        state["disconnect_image"] = new_path
+                        video_config.set("display", "disconnect_image", new_path)
+                        video_stream.save_video_config(video_config)
+                        sess = state["video_session"]
+                        if sess is not None:
+                            sess.set_disconnect_image(new_path)
+                        print(f"[+] Disconnect picture set to: {new_path or '(default placeholder)'}")
                 elif act == "cam":
                     sub = parts[1].lower() if len(parts) > 1 else "select"
                     if sub == "reconnect":
@@ -391,7 +422,6 @@ def main() -> int:
         if dispatcher is not None:
             dispatcher.quit_sig.emit()
 
-    # Initial startup behavior
     if not args.no_audio or args.record:
         start_audio()
     if use_qt and (not args.no_video or args.record):
@@ -418,7 +448,6 @@ def main() -> int:
         audio_service.stop(unload_sink=state["unload_on_exit"])
         return rc
 
-    # Headless audio-only loop
     try:
         repl_loop()
     finally:

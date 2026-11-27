@@ -72,6 +72,7 @@ DEFAULT_VIDEO_CONFIG: Dict[str, Dict[str, str]] = {
     },
     "display": {
         "initial_delay_sec": "0.0",
+        "stream_delay_sec": "0.0",
         "min_delay_sec": "0.0",
         "max_delay_sec": "10.0",
         "delay_step_sec": "0.5",
@@ -79,6 +80,8 @@ DEFAULT_VIDEO_CONFIG: Dict[str, Dict[str, str]] = {
         "start_borderless": "true",
         "start_fullscreen": "false",
         "qt_logging_rules": "qt.qpa.wayland*=false;*.debug=false",
+        "disconnect_image": "",
+        "standby_image": "",
     },
     "encoding": {
         "mode": "cfr",
@@ -396,6 +399,45 @@ class V4L2MJPEGCapture:
 
 
 # ==============================================================================
+# Static Scene / Fallback Image Helpers
+# ==============================================================================
+def load_image_bgr(path: str) -> Optional[Any]:
+    """Load an image file as a BGR numpy array, returning None if empty or unreadable."""
+    p = str(path or "").strip()
+    if not p or cv2 is None:
+        return None
+    if not os.path.isfile(p):
+        logger.warning("Configured image not found: '%s'", p)
+        return None
+    img = cv2.imread(p, cv2.IMREAD_COLOR)
+    if img is None:
+        logger.warning("Failed to decode image file: '%s'", p)
+    return img
+
+
+def make_placeholder_frame(
+    title: str,
+    subtitle: str = "",
+    width: int = 1280,
+    height: int = 720,
+) -> Any:
+    """Generate a clean dark fallback BGR frame when no custom picture is configured."""
+    if np is None or cv2 is None:
+        return None
+    frame = np.full((height, width, 3), (24, 22, 20), dtype=np.uint8)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    t_size, _ = cv2.getTextSize(title, font, 1.3, 2)
+    tx = max(20, (width - t_size[0]) // 2)
+    ty = height // 2 - (10 if subtitle else 0)
+    cv2.putText(frame, title, (tx, ty), font, 1.3, (235, 235, 240), 2, cv2.LINE_AA)
+    if subtitle:
+        s_size, _ = cv2.getTextSize(subtitle, font, 0.7, 1)
+        sx = max(20, (width - s_size[0]) // 2)
+        cv2.putText(frame, subtitle, (sx, ty + 45), font, 0.7, (160, 165, 175), 1, cv2.LINE_AA)
+    return frame
+
+
+# ==============================================================================
 # Background Video Capture Session (CLI + GUI)
 # ==============================================================================
 @dataclass
@@ -406,16 +448,20 @@ class VideoStats:
     width: int = 0
     height: int = 0
     target_delay_sec: float = 0.0
+    stream_delay_sec: float = 0.0
+    effective_delay_sec: float = 0.0
     actual_delay_sec: float = 0.0
     file_size_mb: float = 0.0
     frames_captured: int = 0
     recorded_frames: int = 0
     recording: bool = False
+    showing_standby: bool = False
+    showing_disconnect: bool = False
     save_dir: str = ""
 
 
 class VideoCaptureSession:
-    """Runs V4L2 capture, optional live-toggleable recording, and delayed frame buffering on a background thread."""
+    """Runs V4L2 capture, optional live-toggleable recording, stream delay, dual previews, and fallback pictures."""
 
     def __init__(
         self,
@@ -424,14 +470,18 @@ class VideoCaptureSession:
         config: configparser.ConfigParser,
         record: bool = False,
         on_frame: Optional[Callable[[Any, int, int], None]] = None,
+        on_live_frame: Optional[Callable[[Any, int, int], None]] = None,
         on_stats: Optional[Callable[[VideoStats], None]] = None,
         on_stopped: Optional[Callable[[], None]] = None,
+        disconnect_image_path: Optional[str] = None,
+        standby_image_path: Optional[str] = None,
     ) -> None:
         self.target_bus = target_bus
         self.target_dev = target_dev
         self.config = config
         self._initial_record = record
         self.on_frame = on_frame
+        self.on_live_frame = on_live_frame
         self.on_stats = on_stats
         self.on_stopped = on_stopped
 
@@ -446,6 +496,7 @@ class VideoCaptureSession:
         self.max_delay = config.getfloat("display", "max_delay_sec", fallback=10.0)
         self.step_delay = config.getfloat("display", "delay_step_sec", fallback=0.5)
         self._delay_sec = config.getfloat("display", "initial_delay_sec", fallback=0.0)
+        self._stream_delay_sec = max(0.0, config.getfloat("display", "stream_delay_sec", fallback=0.0))
 
         self._lock = threading.Lock()
         self._rec_lock = threading.Lock()
@@ -455,8 +506,27 @@ class VideoCaptureSession:
         self._stop_event = threading.Event()
         self._reconnect_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._live_preview_enabled = on_live_frame is not None
+        self._show_standby = False
+        self._disconnect_path = (
+            disconnect_image_path
+            if disconnect_image_path is not None
+            else config.get("display", "disconnect_image", fallback="").strip()
+        )
+        self._standby_path = (
+            standby_image_path
+            if standby_image_path is not None
+            else config.get("display", "standby_image", fallback="").strip()
+        )
+        self._disconnect_frame = load_image_bgr(self._disconnect_path)
+        self._standby_frame = load_image_bgr(self._standby_path)
         self.save_dir: str = ""
-        self.stats = VideoStats(target_delay_sec=self._delay_sec, recording=False)
+        self.stats = VideoStats(
+            target_delay_sec=self._delay_sec,
+            stream_delay_sec=self._stream_delay_sec,
+            effective_delay_sec=self._delay_sec + self._stream_delay_sec,
+            recording=False,
+        )
 
     @property
     def is_running(self) -> bool:
@@ -472,14 +542,79 @@ class VideoCaptureSession:
         with self._lock:
             return self._delay_sec
 
+    @property
+    def stream_delay_sec(self) -> float:
+        with self._lock:
+            return self._stream_delay_sec
+
+    @property
+    def effective_delay_sec(self) -> float:
+        with self._lock:
+            return self._delay_sec + self._stream_delay_sec
+
     def set_delay(self, value: float) -> float:
         with self._lock:
             self._delay_sec = max(self.min_delay, min(self.max_delay, float(value)))
             self.stats.target_delay_sec = self._delay_sec
+            self.stats.effective_delay_sec = self._delay_sec + self._stream_delay_sec
             return self._delay_sec
+
+    def set_stream_delay(self, value: float) -> float:
+        """Set global stream delay (seconds) applied on top of video monitor delay."""
+        with self._lock:
+            self._stream_delay_sec = max(0.0, min(30.0, float(value)))
+            self.stats.stream_delay_sec = self._stream_delay_sec
+            self.stats.effective_delay_sec = self._delay_sec + self._stream_delay_sec
+            return self._stream_delay_sec
 
     def adjust_delay(self, delta: float) -> float:
         return self.set_delay(self.delay_sec + delta)
+
+    def set_live_preview_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self._live_preview_enabled = bool(enabled)
+
+    def set_disconnect_image(self, path: str) -> bool:
+        img = load_image_bgr(path)
+        with self._lock:
+            self._disconnect_path = str(path or "").strip()
+            self._disconnect_frame = img
+        if self._disconnect_path and img is not None:
+            logger.info("Disconnect picture set: '%s'", self._disconnect_path)
+            return True
+        if not self._disconnect_path:
+            logger.info("Disconnect picture cleared (using default fallback).")
+        return False
+
+    def set_standby_image(self, path: str) -> bool:
+        img = load_image_bgr(path)
+        with self._lock:
+            self._standby_path = str(path or "").strip()
+            self._standby_frame = img
+        if self._standby_path and img is not None:
+            logger.info("Standby picture set: '%s'", self._standby_path)
+            return True
+        if not self._standby_path:
+            logger.info("Standby picture cleared (using default fallback).")
+        return False
+
+    def set_show_standby(self, enabled: bool) -> bool:
+        with self._lock:
+            self._show_standby = bool(enabled)
+            self.stats.showing_standby = self._show_standby
+            return self._show_standby
+
+    def _get_disconnect_frame(self) -> Any:
+        with self._lock:
+            if self._disconnect_frame is not None:
+                return self._disconnect_frame
+        return make_placeholder_frame("Technical Difficulties", "Camera disconnected — reconnecting...")
+
+    def _get_standby_frame(self) -> Any:
+        with self._lock:
+            if self._standby_frame is not None:
+                return self._standby_frame
+        return make_placeholder_frame("Stream Standby", "Starting soon...")
 
     def start_recording(self) -> str:
         """Start writing raw MJPEG + V4L2 timestamps to a new capture folder without interrupting preview."""
@@ -563,13 +698,33 @@ class VideoCaptureSession:
         self._thread = None
         self.stop_recording()
 
+    def _emit_fallback_frame(self) -> None:
+        """Emit standby picture (if active) or disconnect picture to the streamed output."""
+        if self.on_frame is None:
+            return
+        with self._lock:
+            show_standby = self._show_standby
+        if show_standby:
+            frame = self._get_standby_frame()
+            self.stats.showing_standby = True
+            self.stats.showing_disconnect = False
+        else:
+            frame = self._get_disconnect_frame()
+            self.stats.showing_standby = False
+            self.stats.showing_disconnect = True
+        if frame is not None:
+            fh, fw = frame.shape[:2]
+            self.on_frame(frame, fw, fh)
+
     def _run_loop(self) -> None:
         if self._initial_record:
             self.start_recording()
         else:
             logger.info("Starting video monitor (preview only; recording is off until started).")
 
-        frame_buffer: Deque[Tuple[float, Any]] = collections.deque(maxlen=self.max_buffer_frames)
+        # Store compressed MJPEG bytes (~100KB/frame vs 6MB decoded) so long stream delays stay lightweight
+        max_cap = max(self.max_buffer_frames, 3600)
+        frame_buffer: Deque[Tuple[float, bytes]] = collections.deque(maxlen=max_cap)
         cap: Optional[V4L2MJPEGCapture] = None
         node_path: Optional[str] = None
         locked_devpath: Optional[str] = None
@@ -605,6 +760,7 @@ class VideoCaptureSession:
                             )
                             waiting_logged = True
                         self.stats.connected = False
+                        self._emit_fallback_frame()
                         if self.on_stats:
                             self.on_stats(self.stats)
                         self._stop_event.wait(self.poll_interval)
@@ -625,6 +781,7 @@ class VideoCaptureSession:
                         )
                         cap.start()
                         self.stats.connected = True
+                        self.stats.showing_disconnect = False
                         self.stats.camera_name = found_name or ""
                         self.stats.node = node_path
                         self.stats.width = cap.actual_w
@@ -635,6 +792,7 @@ class VideoCaptureSession:
                         if cap is not None:
                             cap.stop()
                             cap = None
+                        self._emit_fallback_frame()
                         self._stop_event.wait(max(1.0, self.poll_interval))
                         continue
 
@@ -652,32 +810,58 @@ class VideoCaptureSession:
                             self.stats.recorded_frames += 1
 
                     self.stats.frames_captured += 1
-
-                    np_arr = np.frombuffer(raw_mjpeg, dtype=np.uint8)
-                    frame_bgr = cv2.imdecode(np_arr, cv2.IMREAD_COLOR)
-
-                    if frame_bgr is not None:
-                        frame_buffer.append((capture_time, frame_bgr))
+                    frame_buffer.append((capture_time, raw_mjpeg))
 
                     now = time.time()
-                    tgt_delay = self.delay_sec
-                    target_time = now - tgt_delay
+                    with self._lock:
+                        vid_delay = self._delay_sec
+                        str_delay = self._stream_delay_sec
+                        show_standby = self._show_standby
+                        live_enabled = self._live_preview_enabled
+                    eff_delay = vid_delay + str_delay
+                    target_time = now - eff_delay
 
                     while len(frame_buffer) > 1 and frame_buffer[1][0] <= target_time:
                         frame_buffer.popleft()
 
-                    if frame_buffer:
-                        display_frame = frame_buffer[0][1]
-                        actual_delay = now - frame_buffer[0][0]
-                    else:
-                        display_frame = np.zeros((cap.actual_h, cap.actual_w, 3), dtype=np.uint8)
-                        actual_delay = 0.0
+                    # Decode live (0-delay) frame only if live preview is enabled
+                    live_bgr = None
+                    if live_enabled and self.on_live_frame is not None:
+                        live_bgr = cv2.imdecode(np.frombuffer(raw_mjpeg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                        if live_bgr is not None:
+                            self.on_live_frame(live_bgr, cap.actual_w, cap.actual_h)
 
-                    self.stats.target_delay_sec = tgt_delay
+                    # Determine streamed output frame (standby picture OR delayed camera frame)
+                    if show_standby:
+                        display_frame = self._get_standby_frame()
+                        actual_delay = 0.0
+                        self.stats.showing_standby = True
+                        self.stats.showing_disconnect = False
+                        out_h, out_w = (display_frame.shape[:2] if display_frame is not None else (cap.actual_h, cap.actual_w))
+                    else:
+                        self.stats.showing_standby = False
+                        self.stats.showing_disconnect = False
+                        if frame_buffer:
+                            oldest_ts, oldest_bytes = frame_buffer[0]
+                            actual_delay = now - oldest_ts
+                            if oldest_bytes is raw_mjpeg and live_bgr is not None:
+                                display_frame = live_bgr
+                            else:
+                                display_frame = cv2.imdecode(np.frombuffer(oldest_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+                        else:
+                            display_frame = None
+                            actual_delay = 0.0
+                        if display_frame is None:
+                            display_frame = np.zeros((cap.actual_h, cap.actual_w, 3), dtype=np.uint8)
+                        out_w, out_h = cap.actual_w, cap.actual_h
+
+                    self.stats.target_delay_sec = vid_delay
+                    self.stats.stream_delay_sec = str_delay
+                    self.stats.effective_delay_sec = eff_delay
                     self.stats.actual_delay_sec = actual_delay
 
-                    if self.on_frame is not None:
-                        self.on_frame(display_frame, cap.actual_w, cap.actual_h)
+                    if self.on_frame is not None and display_frame is not None:
+                        self.on_frame(display_frame, out_w, out_h)
 
                     if self.on_stats is not None and (now - last_stats_emit) >= 0.2:
                         last_stats_emit = now
@@ -693,6 +877,7 @@ class VideoCaptureSession:
                         cap.stop()
                         cap = None
                     frame_buffer.clear()
+                    self._emit_fallback_frame()
                     self._stop_event.wait(self.poll_interval)
 
         finally:

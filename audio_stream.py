@@ -567,6 +567,7 @@ class PulseInputStream:
         source_name: str,
         volume: float = 1.0,
         delay_ms: float = 0.0,
+        stream_delay_ms: float = 0.0,
     ) -> None:
         self.slot_index = slot_index
         self.settings = settings
@@ -574,6 +575,7 @@ class PulseInputStream:
         self.source_label = self.source_name
         self.volume = float(volume)
         self.delay_ms = float(delay_ms)
+        self.stream_delay_ms = max(0.0, float(stream_delay_ms))
 
         self.stream: Any = None
         self.buffer: Optional[DelayedRingBuffer] = None
@@ -586,11 +588,15 @@ class PulseInputStream:
 
         self._build_buffer()
 
+    @property
+    def effective_delay_ms(self) -> float:
+        return max(0.0, self.delay_ms) + max(0.0, self.stream_delay_ms)
+
     def _build_buffer(self) -> None:
         if np is None:
             self.buffer = None
             return
-        delay_frames = int((max(0.0, self.delay_ms) / 1000.0) * self.settings.sample_rate)
+        delay_frames = int((self.effective_delay_ms / 1000.0) * self.settings.sample_rate)
         self.buffer = DelayedRingBuffer(
             capacity_frames=self.settings.block_size * self.settings.queue_maxsize,
             channels=self.settings.channels,
@@ -598,6 +604,15 @@ class PulseInputStream:
             volume=self.volume,
             block_size=self.settings.block_size,
         )
+
+    def set_stream_delay_ms(self, stream_delay_ms: float) -> None:
+        """Update global stream delay (added on top of slot delay) in-place without stopping PortAudio."""
+        with self.lock:
+            new_ms = max(0.0, float(stream_delay_ms))
+            if abs(new_ms - self.stream_delay_ms) < 0.5:
+                return
+            self.stream_delay_ms = new_ms
+            self._build_buffer()
 
     @property
     def is_active(self) -> bool:
@@ -867,10 +882,21 @@ class AudioBridgeService:
         ]
         self.mixer: Optional[StreamMixer] = None
         self.output_module_id: Optional[str] = None
+        self.stream_delay_sec: float = 0.0
         self._running = False
         self._stop_event = threading.Event()
         self._watchdog_thread: Optional[threading.Thread] = None
         self._lock = threading.RLock()
+
+    def set_stream_delay(self, delay_sec: float) -> float:
+        """Apply global stream delay (seconds) on top of each slot's individual delay."""
+        with self._lock:
+            self.stream_delay_sec = max(0.0, min(30.0, float(delay_sec)))
+            ms = self.stream_delay_sec * 1000.0
+            for mgr in self.input_managers:
+                mgr.set_stream_delay_ms(ms)
+            logger.info("Audio stream delay set to %.2fs (+slot delays)", self.stream_delay_sec)
+            return self.stream_delay_sec
 
     @property
     def is_running(self) -> bool:
@@ -1071,6 +1097,7 @@ class AudioBridgeService:
         return {
             "running": self._running,
             "sink_name": self.settings.out_sink_name,
+            "stream_delay_sec": self.stream_delay_sec,
             "recording": self.recorder.active,
             "recording_format": self.recorder.fmt,
             "recording_path": str(self.recorder.current_filepath) if self.recorder.current_filepath else "",

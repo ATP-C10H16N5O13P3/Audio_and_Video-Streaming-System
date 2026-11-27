@@ -181,6 +181,32 @@ class TestVideoSessionRecording(unittest.TestCase):
             self.assertEqual(stopped_dir, rec_dir)
             self.assertFalse(sess.is_recording)
 
+    def test_stream_delay_stacks_on_audio_and_video(self) -> None:
+        import configparser
+        import video_stream
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Audio: slot delay + stream delay
+            acfg = Path(tmp) / "audio.config"
+            svc = audio_stream.AudioBridgeService(config_path=acfg)
+            svc.input_managers[0].reconfigure(delay_ms=250.0)
+            svc.set_stream_delay(2.5)
+            self.assertAlmostEqual(svc.input_managers[0].effective_delay_ms, 2750.0, places=2)
+
+            # Video: video delay + stream delay + standby toggle
+            vcfg = configparser.ConfigParser()
+            vcfg.read_dict(video_stream.DEFAULT_VIDEO_CONFIG)
+            sess = video_stream.VideoCaptureSession(target_bus=0, target_dev=0, config=vcfg)
+            sess.set_delay(1.5)
+            sess.set_stream_delay(3.0)
+            self.assertAlmostEqual(sess.effective_delay_sec, 4.5, places=2)
+            self.assertTrue(sess.set_show_standby(True))
+            self.assertTrue(sess.stats.showing_standby)
+            if video_stream.cv2 is not None:
+                ph = video_stream.make_placeholder_frame("Technical Difficulties")
+                self.assertIsNotNone(ph)
+                self.assertEqual(ph.shape, (720, 1280, 3))
+
 
 if __name__ == "__main__":
     unittest.main()
